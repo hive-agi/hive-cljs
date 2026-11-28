@@ -133,3 +133,127 @@
         (is (pos? @reads)))
       (testing "and the session it opened is usable"
         (is (some? (:client conn)))))))
+
+;; =============================================================================
+;; The bug this branch fixes: unconditional catch masks genuine failures
+;; =============================================================================
+
+(deftest a-genuine-transport-failure-is-never-masked
+  (testing "a clone that fails while the deadline still has time re-throws, never becomes spent-client"
+    ;; The transport's `send` throws, modelling a broken socket or a remote
+    ;; that refused the connection. The deadline has AMPLE remaining time,
+    ;; so the clone failing is NOT an expiry — it is a genuine error that
+    ;; must propagate so the caller can diagnose it instead of silently
+    ;; writing it off as an expired window.
+    (let [reads     (atom 0)
+          transport (reify Transport
+                      (recv [_ _timeout] (swap! reads inc) nil)
+                      (recv [this] (.recv ^Transport this 0))
+                      (send [_ _msg] (throw (ex-info "broken pipe" {}))))
+          thrown?   (try
+                      (#'nrepl-chan/within {:transport transport}
+                                           (+ (System/currentTimeMillis) 5000))
+                      false
+                      (catch Exception e
+                        (and (instance? clojure.lang.ExceptionInfo e)
+                             (= "broken pipe" (.getMessage e)))))]
+      (testing "the exception escaped rather than being swallowed by the catch"
+        (is (true? thrown?))))))
+
+(deftest a-genuine-transport-failure-with-ample-remaining-is-still-genuine
+  (testing "a transport that fails on send with plenty of time left propagates the error"
+    ;; The check is: was the deadline genuinely spent when the throw
+    ;; happened? If not, it is a transport error regardless of the
+    ;; deadline value — the throw happens inside the clone attempt and
+    ;; must escape so the caller can diagnose.
+    (let [reads     (atom 0)
+          transport (reify Transport
+                      (recv [_ _timeout] (swap! reads inc) nil)
+                      (recv [this] (.recv ^Transport this 0))
+                      (send [_ _msg] (throw (ex-info "refused" {}))))
+          thrown?   (try
+                      (#'nrepl-chan/within {:transport transport}
+                                           (+ (System/currentTimeMillis) 5000))
+                      false
+                      (catch Exception e
+                        (and (instance? clojure.lang.ExceptionInfo e)
+                             (= "refused" (.getMessage e)))))]
+      (testing "5 seconds remaining — the exception is transport failure, not expiry"
+        (is (true? thrown?))))))
+
+(deftest a-genuine-transport-failure-with-a-recently-spent-deadline-is-still-spent
+  (testing "a past deadline catches a transport failure the way it always did"
+    (let [reads     (atom 0)
+          transport (reify Transport
+                      (recv [_ _timeout] (swap! reads inc) nil)
+                      (recv [this] (.recv ^Transport this 0))
+                      (send [_ _msg] (throw (ex-info "boom" {}))))
+          ;; Deadline is 1 ms in the past — genuinely spent.
+          conn  (#'nrepl-chan/within {:transport transport}
+                                     (- (System/currentTimeMillis) 1))]
+      (testing "no read was issued against a spent window"
+        (is (zero? @reads)))
+      (testing "the client is the spent no-op, because the window was already closed"
+        (is (nil? ((:client conn))))
+        (is (nil? ((:client conn) {:op "eval" :code "1"})))))))
+
+;; =============================================================================
+;; Queued late frame: a frame lands AFTER the deadline but before recv wakes
+;; =============================================================================
+
+(deftest a-frame-queued-after-the-deadline-is-never-processed
+  (testing "a frame pushed onto the queue after the window expired is invisible"
+    ;; The transport holds a frame that was queued by a late send
+    ;; arriving after the deadline. The deadline was past when recv
+    ;; was called, so the remaining-ms is negative, `read` returns nil,
+    ;; and the frame is never read — which is what ends the response
+    ;; seq without processing data that arrived too late.
+    (let [reads     (atom 0)
+          frames    (atom [{:out "late bind"}])
+          transport (reify Transport
+                      (recv [_ _timeout]
+                        (swap! reads inc)
+                        (let [[h & t] @frames]
+                          (reset! frames (vec t))
+                          h))
+                      (recv [this] (.recv ^Transport this 0))
+                      (send [this _msg] this))
+          ;; The deadline is already past when we ask within to wrap.
+          ;; The frame was queued before the call, but the window
+          ;; refuses to read it.
+          conn  (#'nrepl-chan/within {:transport transport}
+                                     (- (System/currentTimeMillis) 1))]
+      (testing "not a single read reached the transport"
+        (is (zero? @reads)))
+      (testing "the late frame is still in the queue — it was never consumed"
+        (is (= 1 (count @frames)))))))
+
+;; =============================================================================
+;; Later-live: the same deadline with time remaining still works
+;; =============================================================================
+
+(deftest a-window-with-ample-time-remaining-wraps-and-succeeds
+  (testing "a deadline 5 seconds out produces a live wrapped client"
+    (let [{:keys [reads transport]} (counting-transport)
+          conn  (#'nrepl-chan/within {:transport transport}
+                                     (+ (System/currentTimeMillis) 5000))]
+      (testing "the clone round trip read at least once"
+        (is (pos? @reads)))
+      (testing "the client is live — it answers a message"
+        (is (some? (:client conn)))
+        (let [resp ((:client conn) {:op "eval" :code "1"})]
+          (is (some? resp)))))))
+
+;; =============================================================================
+;; Nil / zero callers: the no-op paths are unchanged
+;; =============================================================================
+
+(deftest no-deadline-no-transport-touch
+  (testing "nil deadline — the conn is handed back with no transport wrapping"
+    (let [conn {:transport :t :client :c}]
+      (is (identical? conn (#'nrepl-chan/within conn nil))))))
+
+(deftest no-transport-on-conn-yields-unchanged-conn
+  (testing "a conn with no :transport is returned as-is even with a live deadline"
+    (let [conn {:client :c}]
+      (is (identical? conn (#'nrepl-chan/within conn (+ (System/currentTimeMillis) 5000)))))))

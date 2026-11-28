@@ -183,7 +183,15 @@
                  ;; A window that ran out while it was being opened is an expired
                  ;; window: report it, never let it escape as a run-killing throw.
                  ;; The caller's own deadline check names it :bind-deadline.
-                 (catch Exception _ spent-client))))
+                 ;;
+                 ;; A window with time remaining when the clone fails is a
+                 ;; GENUINE transport error — a broken socket, a refused
+                 ;; connection — and must propagate so the caller can diagnose
+                 ;; it instead of silently writing it off as spent.
+                 (catch Exception e
+                   (if (<= deadline (System/currentTimeMillis))
+                     spent-client
+                     (throw e))))))
       conn)))
 
 (defn- find-runtime
