@@ -69,34 +69,51 @@
 
 (defn- eval-clj
   "Evaluate a CLJ form on the shadow server session.
-   Returns a Result of {:value <edn> :printed str}."
-  [conn form-str timeout-ms]
-  (if-let [{:keys [client]} conn]
-    (try
-      (let [{:keys [values printed ex status]} (eval-in-session client form-str timeout-ms)]
-        (cond
-          ex                             (r/err :cljs-eval/threw {:ex ex :printed printed})
-          (contains? status :eval-error) (r/err :cljs-eval/eval-error {:printed printed})
-          (empty? values)                (r/err :cljs-eval/no-value {:printed printed})
-          :else                          (r/ok {:value (read-edn (last values))
-                                                :printed printed})))
-      (catch Exception e
-        (r/err :cljs-eval/transport-failed {:cause (.getMessage e)})))
-    (r/err :cljs-eval/not-connected {})))
+   Returns a Result of {:value <edn> :printed str}.
+
+   `deadline` (epoch ms, nil = none) is checked AFTER the reply is fully
+   collected. It cannot shorten the read: nREPL bounds a read by the GAP between
+   frames, not by absolute elapsed time, so a peer that keeps emitting frames
+   inside the gap keeps the read alive however long the total runs. What the
+   deadline CAN do is refuse to act on a reply that only landed too late, which is
+   what keeps a late positive from pinning a runtime the window already reported
+   unmeasured."
+  ([conn form-str timeout-ms] (eval-clj conn form-str timeout-ms nil))
+  ([conn form-str timeout-ms deadline]
+   (if-let [{:keys [client]} conn]
+     (try
+       (let [{:keys [values printed ex status]} (eval-in-session client form-str timeout-ms)
+             expired? (and deadline (>= (System/currentTimeMillis) deadline))]
+         (cond
+           ;; A reply that only ever landed AFTER the deadline is not a reply this
+           ;; call may act on: the commitment it carries was made too late, and an
+           ;; adapter that took it would report a window it had already missed.
+           expired?                      (r/err :cljs-eval/bind-deadline
+                                               {:printed printed :expired? true})
+           ex                            (r/err :cljs-eval/threw {:ex ex :printed printed})
+           (contains? status :eval-error) (r/err :cljs-eval/eval-error {:printed printed})
+           (empty? values)               (r/err :cljs-eval/no-value {:printed printed})
+           :else                         (r/ok {:value (read-edn (last values))
+                                               :printed printed})))
+       (catch Exception e
+         (r/err :cljs-eval/transport-failed {:cause (.getMessage e)})))
+     (r/err :cljs-eval/not-connected {}))))
 
 (defn- run-cljs
   "Evaluate `form` (a form or source text) in build-id's runtime, optionally
    pinned to runtime-id. Returns a Result of {:value <edn> :printed str}."
-  [conn build-id form runtime-id timeout-ms]
-  (let [res (eval-clj conn (cljs-eval-form build-id form runtime-id) timeout-ms)]
-    (if (r/err? res)
-      res
-      (let [{:keys [value printed]} (:ok res)
-            results (when (map? value) (:results value))
-            v       (if (seq results) (read-edn (last results)) value)]
-        (if (and (map? value) (seq (:err value)))
-          (r/err :cljs-eval/runtime-error {:build build-id :detail (:err value)})
-          (r/ok {:value v :printed printed}))))))
+  ([conn build-id form runtime-id timeout-ms]
+   (run-cljs conn build-id form runtime-id timeout-ms nil))
+  ([conn build-id form runtime-id timeout-ms deadline]
+   (let [res (eval-clj conn (cljs-eval-form build-id form runtime-id) timeout-ms deadline)]
+     (if (r/err? res)
+       res
+       (let [{:keys [value printed]} (:ok res)
+             results (when (map? value) (:results value))
+             v       (if (seq results) (read-edn (last results)) value)]
+         (if (and (map? value) (seq (:err value)))
+           (r/err :cljs-eval/runtime-error {:build build-id :detail (:err value)})
+           (r/ok {:value v :printed printed})))))))
 
 (defn- remaining-or
   "`remaining-ms` when it is still in hand, else `ceiling-ms`.
@@ -134,9 +151,15 @@
 
    `remaining-ms` is a deadline over the WHOLE discovery, not per round trip: the
    listing and every probe draw down the same budget, and each round trip is
-   bounded by what is LEFT of it, so a bind cannot outlive the readiness window
-   that asked for it. Nil keeps the shipped behaviour exactly, each round trip
-   taking the channel's own `timeout-ms`."
+   bounded by what is LEFT of it. Nil keeps the shipped behaviour exactly, each
+   round trip taking the channel's own `timeout-ms`.
+
+   The deadline is enforced in TWO places, because they cover different failures.
+   The per-round-trip client bound (`within`) covers a peer that goes silent. It
+   cannot cover a peer that keeps emitting frames, since nREPL resets its read
+   timeout on every frame, so a slow reply can outlive the window however small
+   the budget: that case is caught by refusing a reply whose own arrival is
+   already past the deadline, and by spending nothing further once it is."
   ([conn build-id token timeout-ms]
    (find-runtime conn build-id token timeout-ms nil))
   ([conn build-id token timeout-ms remaining-ms]
@@ -145,7 +168,8 @@
          spent?   (fn [] (when deadline (<= (left) 0)))
          res      (eval-clj (within conn (remaining-or remaining-ms timeout-ms))
                             (repl-runtimes-form build-id)
-                            (remaining-or remaining-ms timeout-ms))]
+                            (remaining-or remaining-ms timeout-ms)
+                            deadline)]
      (if (r/err? res)
        res
        (let [runtimes (get-in res [:ok :value])
@@ -153,7 +177,7 @@
                         (when-not (spent?)
                           (let [budget (remaining-or (left) timeout-ms)
                                 probe  (run-cljs (within conn budget) build-id
-                                                 token-read-form client-id budget)]
+                                                 token-read-form client-id budget deadline)]
                             (and (r/ok? probe) (= token (get-in probe [:ok :value]))))))]
          (if-not (seq runtimes)
            (r/err :cljs-eval/no-runtime
