@@ -139,6 +139,12 @@
    recv spend what is LEFT of one shared budget, so a trickle of frames cannot
    outlive the window however small each gap is.
 
+   A spent budget reads NOTHING and returns nil, which ends the response seq.
+   That is not the same question as a timeout: a timeout bounds how long a read
+   WAITS, and `QueueTransport` answers a `poll` immediately when a frame is
+   already queued, so a nominal 1 ms still returns the data and the reply loop
+   goes on reading. Returning nil is what actually ends it.
+
    The client's own gap timeout is set high because it is never used: the
    wrapper replaces it with the remaining budget on every call. No future and no
    global mutation are involved; the wrapper lives as long as this conn value.
@@ -149,11 +155,12 @@
   (if (nil? deadline)
     conn
     (if-let [tr (:transport conn)]
-      (let [wrapped (reify Transport
-                      (recv [_]
-                        (transport/recv tr (max 1 (- deadline (System/currentTimeMillis)))))
-                      (recv [_ _]
-                        (transport/recv tr (max 1 (- deadline (System/currentTimeMillis)))))
+      (let [read (fn []
+                   (let [ms (- deadline (System/currentTimeMillis))]
+                     (when (pos? ms) (transport/recv tr ms))))
+            wrapped (reify Transport
+                      (recv [_] (read))
+                      (recv [_ _] (read))
                       (send [_ msg] (transport/send tr msg)))]
         (assoc conn :client (nrepl/client-session (nrepl/client wrapped 35000))))
       conn)))
@@ -177,10 +184,16 @@
    (let [deadline (when remaining-ms (+ (System/currentTimeMillis) remaining-ms))
          left     (fn [] (when deadline (- deadline (System/currentTimeMillis))))
          spent?   (fn [] (when deadline (<= (left) 0)))
-         res      (eval-clj (within conn deadline)
-                            (repl-runtimes-form build-id)
-                            (remaining-or remaining-ms timeout-ms)
-                            deadline)]
+         ;; A budget already spent starts NO round trip: `within` would open a
+         ;; session, and opening one is a round trip its own deadline forbids.
+         res      (if (spent?)
+                    (r/err :cljs-eval/bind-deadline
+                           {:build build-id :expired? true
+                            :remaining-ms remaining-ms})
+                    (eval-clj (within conn deadline)
+                              (repl-runtimes-form build-id)
+                              (remaining-or remaining-ms timeout-ms)
+                              deadline))]
      (if (r/err? res)
        res
        (let [runtimes (get-in res [:ok :value])
