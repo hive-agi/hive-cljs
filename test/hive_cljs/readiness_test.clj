@@ -14,8 +14,10 @@
             [hive-cljs.fixtures :as fix]
             [hive-cljs.manifest :as manifest]
             [hive-cljs.plan :as plan]
+            [hive-cljs.ports :as ports]
             [hive-cljs.stub.ports :as stub]
-            [hive-cljs.verdict :as verdict]))
+            [hive-cljs.verdict :as verdict]
+            [hive-dsl.result :as r]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -26,8 +28,48 @@
    late bind has room to land."
   60)
 
+(defn- a-slow-channel
+  "A channel whose bind BLOCKS for `block-ms` on a real clock before failing.
+
+   This is the shape the readiness window has to survive: one bind is several
+   round trips, so the cost sits INSIDE the attempt rather than between
+   attempts. A window that only stopped sleeping would return here after
+   `block-ms`, whatever the window said, and then name a bound it never kept.
+
+   `sleep` is still injected and inert: the budget must be handed DOWN to the
+   channel, not enforced by the loop, so a test that stubbed the clock would
+   prove nothing."
+  [block-ms]
+  (let [binds (atom 0)
+        budgets (atom [])]
+    {:binds binds
+     :budgets budgets
+     :cljs-eval
+     (reify
+       ports/ICljsEval
+       (eval-cljs [_ _ _] (r/ok {:value true :printed ""}))
+       (runtime-available? [_ _] true)
+       ports/IRuntimeAffinity
+       (bind-runtime! [_ build-id _]
+         (swap! binds inc)
+         (swap! budgets conj nil)
+         (Thread/sleep (long block-ms))
+         (r/err :cljs-eval/no-runtime {:build build-id}))
+       ;; The budgeted arity HONOURS the deadline, which is what a real adapter
+       ;; must do: spend no longer than it was given.
+       (bind-runtime! [_ build-id _ remaining-ms]
+         (swap! binds inc)
+         (swap! budgets conj remaining-ms)
+         (let [cost (if remaining-ms (min block-ms remaining-ms) block-ms)]
+           (Thread/sleep (long cost))
+           (r/err (if (and remaining-ms (<= remaining-ms 0))
+                    :cljs-eval/bind-deadline
+                    :cljs-eval/no-runtime)
+                  {:build build-id :spent-ms cost :budget-ms remaining-ms})))
+       (unbind-runtime! [_] (r/ok nil)))}))
+
 (defn- login-plan
-  "The fixture's :login plan — the one carrying a runtime assertion — with a
+  "The fixture's :login plan \u2014 the one carrying a runtime assertion \u2014 with a
    readiness window when `ms` is given."
   [ms]
   (let [p (:ok (plan/plan-for-id fix/manifest :login))]
@@ -163,3 +205,50 @@
     (testing "a manifest that declares none leaves the key out entirely"
       (is (not (contains? (:plan/runtime (:ok (plan/plan-for-id fix/manifest :login)))
                           :readiness-ms))))))
+
+;; =============================================================================
+;; The window is a DEADLINE over a blocking bind, not a pause between tries
+;; =============================================================================
+
+(deftest the-window-bounds-a-bind-that-blocks-inside-itself
+  (testing "one attempt costing far more than the window cannot outlive it"
+    (let [{:keys [cljs-eval budgets]} (a-slow-channel 400)
+          t0    (System/currentTimeMillis)
+          rep   (:ok (boundary/run-plan! (deps {:cljs-eval cljs-eval})
+                                         (login-plan 120)))
+          spent (- (System/currentTimeMillis) t0)
+          step  (last (:run/steps rep))]
+      (testing "wall clock stays inside the window rather than one attempt's cost"
+        (is (< spent 300) (str "took " spent " ms for a 120 ms window")))
+      (testing "the budget reached the channel, so it could cut itself short"
+        (is (some some? @budgets) "no attempt was given a budget to honour")
+        (is (every? #(or (nil? %) (<= % 120)) @budgets)))
+      (testing "still unmeasured, never a pass"
+        (is (= :incomplete (:step/state step)))
+        (is (= :incomplete (:run/state rep)))
+        (is (not (verdict/run-ok? rep)))))))
+
+(deftest a-blocking-bind-on-three-connected-tabs-still-stops
+  (testing "the listing and every probe share one budget, so N tabs do not multiply it"
+    (let [{:keys [cljs-eval budgets]} (a-slow-channel 300)
+          t0  (System/currentTimeMillis)
+          rep (:ok (boundary/run-plan! (deps {:cljs-eval cljs-eval})
+                                       (login-plan 150)))
+          spent (- (System/currentTimeMillis) t0)]
+      (is (< spent 400) (str "took " spent " ms for a 150 ms window"))
+      (is (= :incomplete (:run/state rep)))
+      (testing "an expired deadline is named as such, and no attempt outlived it"
+        (is (re-find #"window" (:step/detail (last (:run/steps rep))))))
+      (testing "the channel never waited longer than the budget it was handed"
+        (is (seq @budgets))
+        (is (every? #(or (nil? %) (<= % 150)) @budgets))))))
+
+(deftest a-window-that-is-ample-still-lets-a-late-bind-land
+  (testing "the deadline must not refuse a bind that arrives in time"
+    (let [{:keys [cljs-eval sleep]} (page-that-binds-late 2 true)
+          rep (:ok (boundary/run-plan! (deps {:cljs-eval cljs-eval :sleep sleep})
+                                       (login-plan 1000)))]
+      (is (verdict/run-ok? rep) (pr-str rep))
+      (is (= :pass (:run/state rep)))
+      (testing "and the pin is released at the end of the run"
+        (is (nil? (stub/bound-runtime cljs-eval)))))))

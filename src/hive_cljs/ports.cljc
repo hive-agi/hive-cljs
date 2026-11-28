@@ -129,11 +129,20 @@
 (defprotocol IRuntimeAffinity
   "Optional: pin evaluation to one specific connected runtime."
 
-  (bind-runtime! [this build-id token]
+  (bind-runtime!
+    [this build-id token]
+    [this build-id token remaining-ms]
     "Pin subsequent `eval-cljs` calls to the runtime whose page carries `token`
      (as stamped by `IPageMarker/mark-session!`).
      Returns a Result of the bound runtime's id, or an err when no connected
-     runtime carries the token.")
+     runtime carries the token.
+
+     `remaining-ms` bounds the WHOLE bind rather than each round trip inside it
+     (nil = the channel's own ceiling). It is a deadline, not a hint: an adapter
+     must stop probing and report an err once it is spent. A caller that sets a
+     readiness window depends on that, because one bind is several round trips,
+     and a window that bounded only the retries would let a single in-flight
+     attempt overrun it by that attempt's whole cost.")
 
   (unbind-runtime! [this]
     "Drop any pin, returning to the toolchain's own runtime choice.

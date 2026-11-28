@@ -457,19 +457,28 @@
 
    A nil or non-positive budget attempts ONCE and never sleeps: that is what a
    caller who asked for no window is entitled to, and it is the behaviour every
-   existing caller already relies on."
+   existing caller already relies on.
+
+   `attempt` receives the budget REMAINING before it starts, and `budget-ms` is a
+   deadline over the whole call rather than a gap between retries. That matters
+   because one bind is not one round trip: a shadow bind lists the connected
+   runtimes and then probes each of them, so a loop that merely stopped SLEEPING
+   after the deadline would let a single in-flight attempt outlive the window by
+   that attempt's entire cost, and then claim a window it never honoured.
+   Passing the remainder down lets an adapter cut its own probing short."
   [attempt budget-ms sleep]
   (if-not (and budget-ms (pos? budget-ms))
-    [(attempt) 1]
+    [(attempt nil) 1]
     (let [sleep    (or sleep (fn [ms] (Thread/sleep (long ms))))
-          deadline (+ (System/currentTimeMillis) budget-ms)]
+          deadline (+ (System/currentTimeMillis) budget-ms)
+          left     (fn [] (- deadline (System/currentTimeMillis)))]
       (loop [n 1]
-        (let [res (attempt)]
+        (let [res (attempt (max 1 (left)))]
           (if (or (r/ok? res) (>= (System/currentTimeMillis) deadline))
             [res n]
             ;; 50 ms between looks: long enough not to spin the nREPL, short
             ;; enough that a runtime registering mid-window is caught at once.
-            (do (sleep (min 50 (max 1 (- deadline (System/currentTimeMillis)))))
+            (do (sleep (min 50 (max 1 (left))))
                 (recur (inc n)))))))))
 
 (defn- runtime-binding
@@ -477,11 +486,17 @@
    Returns nil when bound, or an outcome map when binding failed.
 
    A toolchain registers a page's runtime some time AFTER that page's bundle is
-   ready, so binding exactly once — at the first runtime op — binds too early
-   and takes the whole run down: the page that binds a moment later never gets a
+   ready, so binding exactly once, at the first runtime op, binds too early and
+   takes the whole run down: the page that binds a moment later never gets a
    second look. `:readiness-ms` gives that bind a bounded window, and one still
-   failing at the end of it reports `:incomplete` — never a pass, and never a
+   failing at the end of it reports `:incomplete`, never a pass, and never a
    silent fall-through to whichever runtime the toolchain happens to pick.
+
+   The window is a DEADLINE over the whole bind, not a delay between attempts.
+   One bind is several round trips (list the connected runtimes, probe each),
+   so the remaining budget is handed down to the channel: otherwise a single
+   in-flight attempt would outlive the window by its own full cost and the
+   report would name a bound it never kept.
 
    The window cannot weaken page identity. `bind-runtime!` matches the stamp
    THIS run put on ITS OWN session, so a bind that lands belongs to the driven
@@ -490,20 +505,20 @@
   [{:keys [cljs-eval sleep]} state build-id token {:keys [readiness-ms]}]
   (if (contains? @state :binding)
     (:binding @state)
-    (let [bounded?        (and readiness-ms (pos? readiness-ms))
-          [res attempts] (bind-within #(ports/bind-runtime! cljs-eval build-id token)
+    (let [bounded?       (and readiness-ms (pos? readiness-ms))
+          [res attempts] (bind-within #(ports/bind-runtime! cljs-eval build-id token %)
                                       readiness-ms
                                       sleep)
           outcome        (when (r/err? res)
                            {:state  :incomplete
                             :detail (if bounded?
-                                      (str "unmeasured — the runtime never bound to the driven "
-                                           "page within " readiness-ms " ms (" attempts
+                                      (str "unmeasured \u2014 the runtime never bound to the driven "
+                                           "page within the " readiness-ms " ms window (" attempts
                                            " attempt(s)); no connected runtime carried this "
                                            "run's stamp: " (pr-str res))
                                       (str "runtime not bound to the driven page: "
                                            (pr-str res)))})]
-      (swap! state assoc :binding outcome :bind-attempts attempts)
+      (swap! state assoc :binding outcome)
       outcome)))
 
 ;; =============================================================================

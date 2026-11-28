@@ -98,27 +98,70 @@
           (r/err :cljs-eval/runtime-error {:build build-id :detail (:err value)})
           (r/ok {:value v :printed printed}))))))
 
+(defn- remaining-or
+  "`remaining-ms` when it is still in hand, else `ceiling-ms`.
+
+   A spent budget is a deadline reached, not a licence to run unbounded: the
+   caller wanted nothing more to happen, so the next round trip gets a nominal 1
+   ms rather than the channel's whole ceiling."
+  [remaining-ms ceiling-ms]
+  (if (nil? remaining-ms)
+    ceiling-ms
+    (max 1 (min remaining-ms ceiling-ms))))
+
+(defn- within
+  "`conn` with its session client bounded by `ms` for the NEXT round trip only.
+
+   nREPL bounds a READ on the client, not on the message, so a deadline that is
+   not expressed here is simply not enforced: the channel's own `timeout-ms`
+   would win and one wedged probe would outlive the whole readiness window. A
+   fresh session is cloned over the same transport, which also costs at most
+   `ms`. Without a transport (a test double) the conn is returned untouched."
+  [conn ms]
+  (if-let [tr (:transport conn)]
+    (assoc conn :client (nrepl/client-session (nrepl/client tr ms)))
+    conn))
+
 (defn- find-runtime
   "Client-id of the connected runtime whose page carries `token`.
-   Returns a Result of that id. Probes each runtime at most once."
-  [conn build-id token timeout-ms]
-  (let [res (eval-clj conn (repl-runtimes-form build-id) timeout-ms)]
-    (if (r/err? res)
-      res
-      (let [runtimes (get-in res [:ok :value])
-            carries? (fn [{:keys [client-id]}]
-                       (let [probe (run-cljs conn build-id token-read-form client-id timeout-ms)]
-                         (and (r/ok? probe) (= token (get-in probe [:ok :value])))))]
-        (if-not (seq runtimes)
-          (r/err :cljs-eval/no-runtime
-                 {:build build-id
-                  :hint "no browser is connected to this build — load the app first"})
-          (if-let [hit (first (filter carries? runtimes))]
-            (r/ok (:client-id hit))
-            (r/err :cljs-eval/runtime-not-identified
-                   {:build build-id
-                    :connected (mapv #(select-keys % [:client-id :user-agent]) runtimes)
-                    :hint "no connected runtime carries the session stamp"})))))))
+   Returns a Result of that id. Probes each runtime at most once.
+
+   `remaining-ms` is a deadline over the WHOLE discovery, not per round trip: the
+   listing and every probe draw down the same budget, and each round trip is
+   bounded by what is LEFT of it, so a bind cannot outlive the readiness window
+   that asked for it. Nil keeps the shipped behaviour exactly, each round trip
+   taking the channel's own `timeout-ms`."
+  ([conn build-id token timeout-ms]
+   (find-runtime conn build-id token timeout-ms nil))
+  ([conn build-id token timeout-ms remaining-ms]
+   (let [deadline (when remaining-ms (+ (System/currentTimeMillis) remaining-ms))
+         left     (fn [] (when deadline (- deadline (System/currentTimeMillis))))
+         spent?   (fn [] (when deadline (<= (left) 0)))
+         res      (eval-clj (within conn (remaining-or remaining-ms timeout-ms))
+                            (repl-runtimes-form build-id)
+                            (remaining-or remaining-ms timeout-ms))]
+     (if (r/err? res)
+       res
+       (let [runtimes (get-in res [:ok :value])
+             carries? (fn [{:keys [client-id]}]
+                        (when-not (spent?)
+                          (let [budget (remaining-or (left) timeout-ms)
+                                probe  (run-cljs (within conn budget) build-id
+                                                 token-read-form client-id budget)]
+                            (and (r/ok? probe) (= token (get-in probe [:ok :value]))))))]
+         (if-not (seq runtimes)
+           (r/err :cljs-eval/no-runtime
+                  {:build build-id
+                   :hint "no browser is connected to this build \u2014 load the app first"})
+           (if-let [hit (when-not (spent?) (first (filter carries? runtimes)))]
+             (r/ok (:client-id hit))
+             (r/err (if (spent?) :cljs-eval/bind-deadline :cljs-eval/runtime-not-identified)
+                    {:build build-id
+                     :connected (mapv #(select-keys % [:client-id :user-agent]) runtimes)
+                     :hint (if (spent?)
+                             (str "the " remaining-ms " ms readiness deadline expired before any "
+                                  "connected runtime carried the session stamp")
+                             "no connected runtime carries the session stamp")}))))))))
 
 (defrecord ShadowNrepl [conn-atom opts]
   ports/ICljsEval
@@ -134,9 +177,17 @@
       (and (r/ok? res) (= 1 (get-in res [:ok :value])))))
 
   ports/IRuntimeAffinity
-  (bind-runtime! [_ build-id token]
+  (bind-runtime! [this build-id token]
+    (ports/bind-runtime! this build-id token nil))
+
+  ;; A budget-bounded bind: the SAME page-identity check, with discovery held to
+  ;; a deadline. `find-runtime` is synchronous, so the pin is only ever written
+  ;; by an attempt that RETURNED. An expired budget yields an err and no
+  ;; :runtime-id, so a deadline can never leave a half-made pin behind.
+  (bind-runtime! [_ build-id token remaining-ms]
     (let [res (find-runtime @conn-atom build-id token
-                            (:timeout-ms opts default-timeout-ms))]
+                            (:timeout-ms opts default-timeout-ms)
+                            remaining-ms)]
       (when (r/ok? res)
         (swap! conn-atom assoc :runtime-id (:ok res)))
       res))
