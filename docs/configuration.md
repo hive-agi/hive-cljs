@@ -463,12 +463,22 @@ read alive indefinitely. Every response read is therefore bounded by what is
 left of one shared budget, which makes the window a wall-clock cap rather than
 a budget between retries:
 
-- no new round trip starts after it;
+- no new round trip starts after it, which includes opening the session;
 - no single response read outlives it;
+- once it has passed, no response read happens AT ALL, not even one that would
+  return a frame already sitting in the queue, because that read is what keeps
+  a reply loop going;
 - a reply that only lands after it is refused, so it cannot pin a runtime the
   run already reported unmeasured;
 - it never turns the step into a pass, and never falls through to whichever
   runtime the toolchain would otherwise pick.
+
+A shorter timeout would not be enough, and this is the distinction that makes the
+window absolute rather than merely smaller. A timeout answers "may I keep
+waiting?" and leaves data that has ALREADY arrived untouched: nREPL's transport
+returns a queued frame at once however small the timeout, so a spent window
+handed a nominal 1 ms would still consume the frame and ask again. Only refusing
+the read answers "may I consume at all?".
 
 No background probe is left running, so nothing can pin a runtime after the
 declaration that it did not bind.
