@@ -456,22 +456,22 @@ weakens page identity: `bind-runtime!` matches the stamp THIS run put on ITS OWN
 session, so a wait can only ever land on the driven page, and a tab that never
 carries the stamp is refused at every attempt rather than just the first.
 
-**What the window does and does not guarantee.** It is a deadline on the
-retrying, not a stopwatch on a single blocking call:
+**It is an absolute deadline.** One bind is several round trips (list the
+connected runtimes, then probe each), and nREPL bounds a response read by the
+GAP between frames, so a peer that keeps emitting frames would otherwise keep a
+read alive indefinitely. Every response read is therefore bounded by what is
+left of one shared budget, which makes the window a wall-clock cap rather than
+a budget between retries:
 
-- no NEW round trip starts after it;
+- no new round trip starts after it;
+- no single response read outlives it;
 - a reply that only lands after it is refused, so it cannot pin a runtime the
   run already reported unmeasured;
 - it never turns the step into a pass, and never falls through to whichever
   runtime the toolchain would otherwise pick.
 
-It is NOT a hard wall-clock cap. One bind is several round trips (list the
-connected runtimes, then probe each), and a peer that keeps emitting nREPL
-response frames keeps its read alive without ever exceeding a per-frame
-timeout. A single in-flight round trip can therefore finish slightly after the
-deadline, bounded by that one round trip. Preempting it would mean abandoning a
-future, and an abandoned probe that later succeeded would re-pin a runtime the
-run had already reported unmeasured, which is the worse failure.
+No background probe is left running, so nothing can pin a runtime after the
+declaration that it did not bind.
 
 A bind still failing at the deadline reports `:incomplete` and says
 "unmeasured", naming the window and the attempt count, rather than blaming the
