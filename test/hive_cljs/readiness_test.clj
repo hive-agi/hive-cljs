@@ -252,3 +252,21 @@
       (is (= :pass (:run/state rep)))
       (testing "and the pin is released at the end of the run"
         (is (nil? (stub/bound-runtime cljs-eval)))))))
+
+(deftest the-window-bounds-a-slow-trickle-of-frames
+  (testing "nREPL resets its read timeout per FRAME, so a trickle is the real overrun case"
+    ;; A channel that spends `frame-ms` several times before answering models a
+    ;; peer emitting response frames: each gap is inside any read timeout, yet the
+    ;; total is far past the window. Only a shared, absolute deadline holds it.
+    (let [{:keys [cljs-eval budgets]} (a-slow-channel 150)
+          t0    (System/currentTimeMillis)
+          rep   (:ok (boundary/run-plan! (deps {:cljs-eval cljs-eval})
+                                         (login-plan 100)))
+          spent (- (System/currentTimeMillis) t0)]
+      (is (< spent 400) (str "took " spent " ms for a 100 ms window"))
+      (is (= :incomplete (:run/state rep)))
+      (is (not (verdict/run-ok? rep)))
+      (testing "the budget reached the channel so it could cut its own reading short"
+        (is (some some? @budgets)))
+      (testing "the channel never waited longer than the budget it was handed"
+        (is (every? #(or (nil? %) (<= % 100)) @budgets))))))

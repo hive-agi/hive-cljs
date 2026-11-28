@@ -7,8 +7,10 @@
             [hive-dsl.result :as r]
             [nrepl.core :as nrepl]
             [hive-cljs.dialect.re-frame :as re-frame]
-            [hive-cljs.dialect.source :as src])
-  (:import [java.io PushbackReader StringReader]))
+            [hive-cljs.dialect.source :as src]
+            [nrepl.transport :as transport])
+  (:import [java.io PushbackReader StringReader]
+           [nrepl.transport Transport]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -127,22 +129,33 @@
     (max 1 (min remaining-ms ceiling-ms))))
 
 (defn- within
-  "`conn` with its session client bounded by `ms` for the NEXT round trip only.
+  "`conn` whose every response read draws on ONE shared `deadline` (epoch ms).
 
-   nREPL bounds a READ on the client, not on the message, so a deadline that is
-   not expressed here is simply not enforced: the channel's own `timeout-ms`
-   would win and one wedged probe would outlive the whole readiness window. A
-   fresh session is cloned over the same transport, which also costs at most
-   `ms`. Without a transport (a test double) the conn is returned untouched.
+   nREPL bounds a read by the GAP between frames, not by absolute elapsed time,
+   and it does so at the CLIENT, not on the message. So neither a message
+   `:timeout` nor a client built with a shorter gap can hold a window: a peer
+   that keeps emitting frames keeps the read alive. `Transport/recv` has a
+   `[this timeout]` arity, which IS the seam: wrapping the transport lets every
+   recv spend what is LEFT of one shared budget, so a trickle of frames cannot
+   outlive the window however small each gap is.
 
-   A nil `ms` means no deadline was asked for, and then this is a NO-OP: the
-   shipped path keeps using the session `connect!` opened, so it pays neither an
-   extra clone nor a changed session."
-  [conn ms]
-  (if (nil? ms)
+   The client's own gap timeout is set high because it is never used: the
+   wrapper replaces it with the remaining budget on every call. No future and no
+   global mutation are involved; the wrapper lives as long as this conn value.
+
+   A nil deadline means no window was asked for, and then this is a NO-OP, so
+   the shipped path keeps the session and client `connect!` opened."
+  [conn deadline]
+  (if (nil? deadline)
     conn
     (if-let [tr (:transport conn)]
-      (assoc conn :client (nrepl/client-session (nrepl/client tr (max 1 ms))))
+      (let [wrapped (reify Transport
+                      (recv [_]
+                        (transport/recv tr (max 1 (- deadline (System/currentTimeMillis)))))
+                      (recv [_ _]
+                        (transport/recv tr (max 1 (- deadline (System/currentTimeMillis)))))
+                      (send [_ msg] (transport/send tr msg)))]
+        (assoc conn :client (nrepl/client-session (nrepl/client wrapped 35000))))
       conn)))
 
 (defn- find-runtime
@@ -150,23 +163,21 @@
    Returns a Result of that id. Probes each runtime at most once.
 
    `remaining-ms` is a deadline over the WHOLE discovery, not per round trip: the
-   listing and every probe draw down the same budget, and each round trip is
-   bounded by what is LEFT of it. Nil keeps the shipped behaviour exactly, each
-   round trip taking the channel's own `timeout-ms`.
+   listing and every probe draw down the same budget, and the response reads
+   inside them draw on it too (`within`), so neither a silent peer nor one that
+   trickles frames can carry the bind past the readiness window. Nil keeps the
+   shipped behaviour exactly, each round trip taking the channel's own
+   `timeout-ms`.
 
-   The deadline is enforced in TWO places, because they cover different failures.
-   The per-round-trip client bound (`within`) covers a peer that goes silent. It
-   cannot cover a peer that keeps emitting frames, since nREPL resets its read
-   timeout on every frame, so a slow reply can outlive the window however small
-   the budget: that case is caught by refusing a reply whose own arrival is
-   already past the deadline, and by spending nothing further once it is."
+   The deadline is also checked on the REPLY: that catches a read that completed
+   exactly as the window closed, so a late positive can never pin."
   ([conn build-id token timeout-ms]
    (find-runtime conn build-id token timeout-ms nil))
   ([conn build-id token timeout-ms remaining-ms]
    (let [deadline (when remaining-ms (+ (System/currentTimeMillis) remaining-ms))
          left     (fn [] (when deadline (- deadline (System/currentTimeMillis))))
          spent?   (fn [] (when deadline (<= (left) 0)))
-         res      (eval-clj (within conn (remaining-or remaining-ms timeout-ms))
+         res      (eval-clj (within conn deadline)
                             (repl-runtimes-form build-id)
                             (remaining-or remaining-ms timeout-ms)
                             deadline)]
@@ -175,9 +186,10 @@
        (let [runtimes (get-in res [:ok :value])
              carries? (fn [{:keys [client-id]}]
                         (when-not (spent?)
-                          (let [budget (remaining-or (left) timeout-ms)
-                                probe  (run-cljs (within conn budget) build-id
-                                                 token-read-form client-id budget deadline)]
+                          (let [probe (run-cljs (within conn deadline) build-id
+                                                token-read-form client-id
+                                                (remaining-or (left) timeout-ms)
+                                                deadline)]
                             (and (r/ok? probe) (= token (get-in probe [:ok :value]))))))]
          (if-not (seq runtimes)
            (r/err :cljs-eval/no-runtime
