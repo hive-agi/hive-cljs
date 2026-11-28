@@ -213,7 +213,7 @@
             :faults        (mutation/normalize-faults (:faults raw))}
            (select-keys raw [:browser :headless :timeout-ms :poll-ms :frame
                              :ignore-https-errors :viewport :iframe :window-class :launch-args
-                             :app-db-schema :app-db-check])
+                             :app-db-schema :app-db-check :runtime-readiness-ms])
            (when (contains? raw :http-allow) {:http-allow (vec (:http-allow raw))})
            (when (seq matrix) {:matrix matrix}))))
 

@@ -451,17 +451,59 @@
     (when-let [source (ports/bootstrap-source cljs-eval)]
       (ports/bootstrap! driver session source))))
 
+(defn- bind-within
+  "Call `attempt` until it succeeds or `budget-ms` runs out.
+   Returns `[last-result attempts]`.
+
+   A nil or non-positive budget attempts ONCE and never sleeps: that is what a
+   caller who asked for no window is entitled to, and it is the behaviour every
+   existing caller already relies on."
+  [attempt budget-ms sleep]
+  (if-not (and budget-ms (pos? budget-ms))
+    [(attempt) 1]
+    (let [sleep    (or sleep (fn [ms] (Thread/sleep (long ms))))
+          deadline (+ (System/currentTimeMillis) budget-ms)]
+      (loop [n 1]
+        (let [res (attempt)]
+          (if (or (r/ok? res) (>= (System/currentTimeMillis) deadline))
+            [res n]
+            ;; 50 ms between looks: long enough not to spin the nREPL, short
+            ;; enough that a runtime registering mid-window is caught at once.
+            (do (sleep (min 50 (max 1 (- deadline (System/currentTimeMillis)))))
+                (recur (inc n)))))))))
+
 (defn- runtime-binding
   "Bind the runtime channel to the driven page, at most once per run.
-   Returns nil when bound, or an outcome map when binding failed."
-  [{:keys [cljs-eval]} state build-id token]
+   Returns nil when bound, or an outcome map when binding failed.
+
+   A toolchain registers a page's runtime some time AFTER that page's bundle is
+   ready, so binding exactly once — at the first runtime op — binds too early
+   and takes the whole run down: the page that binds a moment later never gets a
+   second look. `:readiness-ms` gives that bind a bounded window, and one still
+   failing at the end of it reports `:incomplete` — never a pass, and never a
+   silent fall-through to whichever runtime the toolchain happens to pick.
+
+   The window cannot weaken page identity. `bind-runtime!` matches the stamp
+   THIS run put on ITS OWN session, so a bind that lands belongs to the driven
+   page; no other tab can satisfy it however long the wait, and a tab that never
+   carries the stamp is refused at every attempt, not just the first."
+  [{:keys [cljs-eval sleep]} state build-id token {:keys [readiness-ms]}]
   (if (contains? @state :binding)
     (:binding @state)
-    (let [res     (ports/bind-runtime! cljs-eval build-id token)
-          outcome (when (r/err? res)
-                    {:state :incomplete
-                     :detail (str "runtime not bound to the driven page: " (pr-str res))})]
-      (swap! state assoc :binding outcome)
+    (let [bounded?        (and readiness-ms (pos? readiness-ms))
+          [res attempts] (bind-within #(ports/bind-runtime! cljs-eval build-id token)
+                                      readiness-ms
+                                      sleep)
+          outcome        (when (r/err? res)
+                           {:state  :incomplete
+                            :detail (if bounded?
+                                      (str "unmeasured — the runtime never bound to the driven "
+                                           "page within " readiness-ms " ms (" attempts
+                                           " attempt(s)); no connected runtime carried this "
+                                           "run's stamp: " (pr-str res))
+                                      (str "runtime not bound to the driven page: "
+                                           (pr-str res)))})]
+      (swap! state assoc :binding outcome :bind-attempts attempts)
       outcome)))
 
 ;; =============================================================================
@@ -561,7 +603,7 @@
     (perform-witness! driver session state op)
 
     :runtime
-    (or (when (and token cljs-eval) (runtime-binding deps state build-id token))
+    (or (when (and token cljs-eval) (runtime-binding deps state build-id token rt))
         (perform-runtime! cljs-eval build-id op rt))
 
     :http
