@@ -116,11 +116,17 @@
    not expressed here is simply not enforced: the channel's own `timeout-ms`
    would win and one wedged probe would outlive the whole readiness window. A
    fresh session is cloned over the same transport, which also costs at most
-   `ms`. Without a transport (a test double) the conn is returned untouched."
+   `ms`. Without a transport (a test double) the conn is returned untouched.
+
+   A nil `ms` means no deadline was asked for, and then this is a NO-OP: the
+   shipped path keeps using the session `connect!` opened, so it pays neither an
+   extra clone nor a changed session."
   [conn ms]
-  (if-let [tr (:transport conn)]
-    (assoc conn :client (nrepl/client-session (nrepl/client tr ms)))
-    conn))
+  (if (nil? ms)
+    conn
+    (if-let [tr (:transport conn)]
+      (assoc conn :client (nrepl/client-session (nrepl/client tr (max 1 ms))))
+      conn)))
 
 (defn- find-runtime
   "Client-id of the connected runtime whose page carries `token`.
