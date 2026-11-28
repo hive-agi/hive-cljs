@@ -437,6 +437,46 @@ the toolchain, the kinds its channel carries (`:channel`) and the faults it
 cannot (`:faults`). A run where no fault was ever applied is
 `:mutation/unmeasured` rather than a 0.0 score: the suite was never challenged.
 
+#### `e2e :runtime-readiness-ms` — waiting for the driven page's runtime
+
+A toolchain registers a page's runtime some time AFTER that page's bundle is
+ready. Bound at the run's first runtime op, that registration is often too
+early: every runtime step then reports an unbound runtime
+(`:cljs-eval/no-runtime`, `:cljs-eval/runtime-not-identified`) for a page whose
+bundle is perfectly ready and which binds a moment later.
+
+Setting a positive window retries the SAME bind until the deadline:
+
+```clojure
+:hive.cljs/e2e {:runtime-readiness-ms 2000}
+```
+
+Absent or `0` keeps the shipped single attempt, byte for byte. The retry never
+weakens page identity: `bind-runtime!` matches the stamp THIS run put on ITS OWN
+session, so a wait can only ever land on the driven page, and a tab that never
+carries the stamp is refused at every attempt rather than just the first.
+
+**What the window does and does not guarantee.** It is a deadline on the
+retrying, not a stopwatch on a single blocking call:
+
+- no NEW round trip starts after it;
+- a reply that only lands after it is refused, so it cannot pin a runtime the
+  run already reported unmeasured;
+- it never turns the step into a pass, and never falls through to whichever
+  runtime the toolchain would otherwise pick.
+
+It is NOT a hard wall-clock cap. One bind is several round trips (list the
+connected runtimes, then probe each), and a peer that keeps emitting nREPL
+response frames keeps its read alive without ever exceeding a per-frame
+timeout. A single in-flight round trip can therefore finish slightly after the
+deadline, bounded by that one round trip. Preempting it would mean abandoning a
+future, and an abandoned probe that later succeeded would re-pin a runtime the
+run had already reported unmeasured, which is the worse failure.
+
+A bind still failing at the deadline reports `:incomplete` and says
+"unmeasured", naming the window and the attempt count, rather than blaming the
+app.
+
 ### `:hive.cljs/watch` — build → e2e coupling
 
 ```clojure
@@ -506,6 +546,7 @@ A run that measured nothing is `:unavailable`, never a pass.
 | `e2e :scenario-paths` / `:faults` | none / `[]` |
 | `e2e :app-db-schema` | none — no invariant asserted |
 | `e2e :app-db-check` | `:every-step` (only consulted with a schema) |
+| `e2e :runtime-readiness-ms` | none - one attempt, no wait ([below](#e2e-runtime-readiness-ms-waiting-for-the-driven-pages-runtime)) |
 | `e2e :http-allow` | none — no `[:http …]` step plans ([steps.md](steps.md#http-steps-the-harness-acts-out-of-band)) |
 | `watch :debounce-ms` | `500` |
 | `watch :on-build-success` / `:on-build-failure` | `[]` / `[]` |
