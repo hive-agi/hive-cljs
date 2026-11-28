@@ -253,6 +253,41 @@
       (testing "and the pin is released at the end of the run"
         (is (nil? (stub/bound-runtime cljs-eval)))))))
 
+(deftest a-spent-budget-is-rendered-unmeasured-through-the-boundary
+  (testing "a channel whose bind deadline is already spent reports unmeasured, never a pass"
+    ;; The channel-level test (nrepl-deadline-test) proves that no response read
+    ;; happens. This proves the BOUNDARY still turns that into the documented
+    ;; outcome, so the guarantee is not confined to one adapter.
+    (let [evals (atom 0)
+          ce  (reify
+                ports/ICljsEval
+                (eval-cljs [_ _ _]
+                  (swap! evals inc)
+                  (r/ok {:value true :printed ""}))
+                (runtime-available? [_ _] true)
+                ports/IRuntimeAffinity
+                (bind-runtime! [_ build-id _]
+                  (r/err :cljs-eval/no-runtime {:build build-id}))
+                ;; Refuses the instant it is handed a spent budget, so nothing is
+                ;; ever evaluated in a runtime this bind never identified.
+                (bind-runtime! [_ build-id _ remaining-ms]
+                  (if (and remaining-ms (<= remaining-ms 0))
+                    (r/err :cljs-eval/bind-deadline
+                           {:build build-id :remaining-ms remaining-ms})
+                    (r/err :cljs-eval/no-runtime {:build build-id})))
+                (unbind-runtime! [_] (r/ok nil)))
+          rep  (:ok (boundary/run-plan! (deps {:cljs-eval ce :sleep (fn [_] nil)})
+                                        (login-plan 1)))
+          step (last (:run/steps rep))]
+      (is (= :incomplete (:run/state rep)))
+      (is (= :incomplete (:step/state step)))
+      (is (not (verdict/run-ok? rep)))
+      (testing "it is named as unmeasured, with the window"
+        (is (re-find #"unmeasured" (:step/detail step)))
+        (is (re-find #"1 ms" (:step/detail step))))
+      (testing "and nothing was evaluated in an unidentified runtime"
+        (is (zero? @evals))))))
+
 (deftest the-window-bounds-a-slow-trickle-of-frames
   (testing "nREPL resets its read timeout per FRAME, so a trickle is the real overrun case"
     ;; A channel that spends `frame-ms` several times before answering models a
