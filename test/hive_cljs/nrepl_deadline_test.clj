@@ -79,6 +79,47 @@
 ;; Controls: the fix must not over-correct
 ;; =============================================================================
 
+(deftest within-itself-refuses-a-spent-deadline
+  (testing "called DIRECTLY with a past deadline, within neither reads nor throws"
+    ;; find-runtime short-circuits before ever reaching `within`, so a test that
+    ;; only drives bind-runtime! says nothing about this fn. Called on its own
+    ;; with a spent deadline it must not clone the session either: a clone is a
+    ;; round trip no reply answers, and it would throw out of every caller.
+    (let [{:keys [reads transport]} (counting-transport)
+          conn (#'nrepl-chan/within {:transport transport}
+                                    (- (System/currentTimeMillis) 1))]
+      (testing "it answers without touching the transport"
+        (is (zero? @reads)))
+      (testing "and its client sends nothing and reads nothing"
+        (is (nil? ((:client conn))))
+        (is (nil? ((:client conn) {:op "eval" :code "1"})))
+        (is (zero? @reads))))))
+
+(deftest a-window-that-expires-while-opening-the-session-does-not-throw
+  (testing "a POSITIVE budget that runs out during the clone yields a dead client, not an exception"
+    ;; The gap this covers: `within` is entered while time is left, so it takes
+    ;; the wrap path, and the budget then expires inside the session clone that
+    ;; client-session opens. That clone read answers nil, client-session cannot
+    ;; find :new-session, and it throws. The throw would happen while `within` is
+    ;; being evaluated for eval-clj's ARGUMENT, which is outside eval-clj's try,
+    ;; so it would kill a run instead of reporting an expired window.
+    ;;
+    ;; Deterministic and inert: the transport never answers, and the deadline is
+    ;; 1 ms, so the clone's read is refused rather than waited on. No clock is
+    ;; slept on and no frame is ever queued.
+    (let [reads     (atom 0)
+          transport (reify Transport
+                      (recv [_ _timeout] (swap! reads inc) nil)
+                      (recv [this] (.recv ^Transport this 0))
+                      (send [this _msg] this))
+          conn      (#'nrepl-chan/within {:transport transport}
+                                         (+ (System/currentTimeMillis) 1))]
+      (testing "it returns a conn instead of throwing"
+        (is (some? conn)))
+      (testing "with a client that neither sends nor reads"
+        (is (nil? ((:client conn))))
+        (is (nil? ((:client conn) {:op "eval" :code "1"})))))))
+
 (deftest an-absent-deadline-is-a-no-op
   (testing "no window asked for means the connection is handed back untouched"
     (let [conn {:transport :t :client :c}]

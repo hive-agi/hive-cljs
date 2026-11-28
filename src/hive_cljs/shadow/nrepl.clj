@@ -152,8 +152,17 @@
    A nil deadline means no window was asked for, and then this is a NO-OP, so
    the shipped path keeps the session and client `connect!` opened."
   [conn deadline]
-  (if (nil? deadline)
-    conn
+  (cond
+    (nil? deadline) conn
+
+    ;; Already spent: hand back a client that sends nothing and reads nothing.
+    ;; Building one through `client-session` would CLONE the session, and a
+    ;; clone is a round trip no reply will ever answer, so it would throw out
+    ;; of every caller rather than report an expired window.
+    (<= deadline (System/currentTimeMillis))
+    (assoc conn :client (fn ([] nil) ([_msg] nil)))
+
+    :else
     (if-let [tr (:transport conn)]
       (let [read (fn []
                    (let [ms (- deadline (System/currentTimeMillis))]
@@ -161,8 +170,20 @@
             wrapped (reify Transport
                       (recv [_] (read))
                       (recv [_ _] (read))
-                      (send [_ msg] (transport/send tr msg)))]
-        (assoc conn :client (nrepl/client-session (nrepl/client wrapped 35000))))
+                      (send [_ msg] (transport/send tr msg)))
+            ;; A client that does nothing, for a window that closed while the
+            ;; session was being opened.
+            spent-client (fn ([] nil) ([_msg] nil))]
+        (assoc conn :client
+               (try
+                 (nrepl/client-session (nrepl/client wrapped 35000))
+                 ;; The budget can expire BETWEEN the check above and the clone
+                 ;; this opens, which is a round trip. Its read then answers nil
+                 ;; and `client-session` throws, because no :new-session arrived.
+                 ;; A window that ran out while it was being opened is an expired
+                 ;; window: report it, never let it escape as a run-killing throw.
+                 ;; The caller's own deadline check names it :bind-deadline.
+                 (catch Exception _ spent-client))))
       conn)))
 
 (defn- find-runtime
