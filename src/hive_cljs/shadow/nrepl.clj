@@ -150,7 +150,15 @@
    global mutation are involved; the wrapper lives as long as this conn value.
 
    A nil deadline means no window was asked for, and then this is a NO-OP, so
-   the shipped path keeps the session and client `connect!` opened."
+   the shipped path keeps the session and client `connect!` opened.
+
+   When the session CLONE fails, the cause is classified from what was OBSERVED
+   to throw, not from a post-hoc clock comparison. A transport that threw on
+   `send`/`recv` failed for its own reason and stays a genuine transport error
+   even when handling crossed the deadline; only a clone that threw with NO
+   transport fault beneath it (the read simply answered nil and `client-session`
+   never saw `:new-session`) is an expired window. The clock is consulted only
+   as the tiebreaker for that no-fault case."
   [conn deadline]
   (cond
     (nil? deadline) conn
@@ -164,13 +172,24 @@
 
     :else
     (if-let [tr (:transport conn)]
-      (let [read (fn []
+      (let [transport-fault (atom nil)
+            read (fn []
                    (let [ms (- deadline (System/currentTimeMillis))]
-                     (when (pos? ms) (transport/recv tr ms))))
+                     (when (pos? ms)
+                       (try
+                         (transport/recv tr ms)
+                         (catch Exception e
+                           (reset! transport-fault e)
+                           (throw e))))))
             wrapped (reify Transport
                       (recv [_] (read))
                       (recv [_ _] (read))
-                      (send [_ msg] (transport/send tr msg)))
+                      (send [_ msg]
+                        (try
+                          (transport/send tr msg)
+                          (catch Exception e
+                            (reset! transport-fault e)
+                            (throw e)))))
             ;; A client that does nothing, for a window that closed while the
             ;; session was being opened.
             spent-client (fn ([] nil) ([_msg] nil))]
@@ -184,14 +203,25 @@
                  ;; window: report it, never let it escape as a run-killing throw.
                  ;; The caller's own deadline check names it :bind-deadline.
                  ;;
-                 ;; A window with time remaining when the clone fails is a
-                 ;; GENUINE transport error — a broken socket, a refused
-                 ;; connection — and must propagate so the caller can diagnose
-                 ;; it instead of silently writing it off as spent.
+                 ;; A clone that failed while the transport under it THREW is a
+                 ;; GENUINE transport error -- a broken socket, a refused
+                 ;; connection -- and must propagate so the caller can diagnose
+                 ;; it instead of silently writing it off as spent. The observed
+                 ;; fault decides that, not the clock: a send that failed is a
+                 ;; send that failed even if handling it crossed the deadline.
                  (catch Exception e
-                   (if (<= deadline (System/currentTimeMillis))
-                     spent-client
-                     (throw e))))))
+                   (if (some? @transport-fault)
+                     ;; The transport under the clone THREW: a broken socket, a
+                     ;; refused connection. Genuine, whatever the clock says.
+                     (throw @transport-fault)
+                     ;; Nothing threw. The clone simply never received
+                     ;; :new-session -- either the budget denied its read, or a
+                     ;; silent peer answered nothing. Both leave nothing to act
+                     ;; on, so hand back the dead client instead of letting an
+                     ;; nREPL IllegalStateException escape a Result-returning
+                     ;; port. No clock is consulted: the clone failing with no
+                     ;; observed fault is not evidence about WHO failed.
+                     spent-client)))))
       conn)))
 
 (defn- find-runtime
@@ -206,46 +236,62 @@
    `timeout-ms`.
 
    The deadline is also checked on the REPLY: that catches a read that completed
-   exactly as the window closed, so a late positive can never pin."
+   exactly as the window closed, so a late positive can never pin.
+
+   `within` is evaluated in ARGUMENT position of `eval-clj`, which is OUTSIDE
+   that call's own try. A session clone that fails there would therefore escape
+   every caller, and `bind-runtime!` -- which promises a Result -- would throw
+   instead. This try is the narrow seam that keeps that promise: a genuine
+   transport failure becomes the same `:cljs-eval/transport-failed` Result the
+   eval path already returns, with the ORIGINAL cause preserved, so the public
+   port never throws and never leaves a pin behind."
   ([conn build-id token timeout-ms]
    (find-runtime conn build-id token timeout-ms nil))
   ([conn build-id token timeout-ms remaining-ms]
    (let [deadline (when remaining-ms (+ (System/currentTimeMillis) remaining-ms))
          left     (fn [] (when deadline (- deadline (System/currentTimeMillis))))
-         spent?   (fn [] (when deadline (<= (left) 0)))
-         ;; A budget already spent starts NO round trip: `within` would open a
-         ;; session, and opening one is a round trip its own deadline forbids.
-         res      (if (spent?)
-                    (r/err :cljs-eval/bind-deadline
-                           {:build build-id :expired? true
-                            :remaining-ms remaining-ms})
-                    (eval-clj (within conn deadline)
-                              (repl-runtimes-form build-id)
-                              (remaining-or remaining-ms timeout-ms)
-                              deadline))]
-     (if (r/err? res)
-       res
-       (let [runtimes (get-in res [:ok :value])
-             carries? (fn [{:keys [client-id]}]
-                        (when-not (spent?)
-                          (let [probe (run-cljs (within conn deadline) build-id
-                                                token-read-form client-id
-                                                (remaining-or (left) timeout-ms)
-                                                deadline)]
-                            (and (r/ok? probe) (= token (get-in probe [:ok :value]))))))]
-         (if-not (seq runtimes)
-           (r/err :cljs-eval/no-runtime
-                  {:build build-id
-                   :hint "no browser is connected to this build \u2014 load the app first"})
-           (if-let [hit (when-not (spent?) (first (filter carries? runtimes)))]
-             (r/ok (:client-id hit))
-             (r/err (if (spent?) :cljs-eval/bind-deadline :cljs-eval/runtime-not-identified)
-                    {:build build-id
-                     :connected (mapv #(select-keys % [:client-id :user-agent]) runtimes)
-                     :hint (if (spent?)
-                             (str "the " remaining-ms " ms readiness deadline expired before any "
-                                  "connected runtime carried the session stamp")
-                             "no connected runtime carries the session stamp")}))))))))
+         spent?   (fn [] (when deadline (<= (left) 0)))]
+     (try
+       (let [;; A budget already spent starts NO round trip: `within` would open a
+             ;; session, and opening one is a round trip its own deadline forbids.
+             res (if (spent?)
+                   (r/err :cljs-eval/bind-deadline
+                          {:build build-id :expired? true
+                           :remaining-ms remaining-ms})
+                   (eval-clj (within conn deadline)
+                             (repl-runtimes-form build-id)
+                             (remaining-or remaining-ms timeout-ms)
+                             deadline))]
+         (if (r/err? res)
+           res
+           (let [runtimes (get-in res [:ok :value])
+                 carries? (fn [{:keys [client-id]}]
+                            (when-not (spent?)
+                              (let [probe (run-cljs (within conn deadline) build-id
+                                                    token-read-form client-id
+                                                    (remaining-or (left) timeout-ms)
+                                                    deadline)]
+                                (and (r/ok? probe) (= token (get-in probe [:ok :value]))))))]
+             (if-not (seq runtimes)
+               (r/err :cljs-eval/no-runtime
+                      {:build build-id
+                       :hint "no browser is connected to this build \u2014 load the app first"})
+               (if-let [hit (when-not (spent?) (first (filter carries? runtimes)))]
+                 (r/ok (:client-id hit))
+                 (r/err (if (spent?) :cljs-eval/bind-deadline :cljs-eval/runtime-not-identified)
+                        {:build build-id
+                         :connected (mapv #(select-keys % [:client-id :user-agent]) runtimes)
+                         :hint (if (spent?)
+                                 (str "the " remaining-ms " ms readiness deadline expired before any "
+                                      "connected runtime carried the session stamp")
+                                 "no connected runtime carries the session stamp")}))))))
+       ;; A clone failed with a genuine transport fault beneath it (`within`
+       ;; re-throws exactly the observed one). Report it as the typed Result the
+       ;; contract promises, rather than letting it escape the public port; its
+       ;; message is therefore the ORIGINAL cause, not a rebranded deadline.
+       (catch Exception e
+         (r/err :cljs-eval/transport-failed
+                {:build build-id :cause (.getMessage e)}))))))
 
 (defrecord ShadowNrepl [conn-atom opts]
   ports/ICljsEval

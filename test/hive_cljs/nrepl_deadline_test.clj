@@ -142,9 +142,9 @@
   (testing "a clone that fails while the deadline still has time re-throws, never becomes spent-client"
     ;; The transport's `send` throws, modelling a broken socket or a remote
     ;; that refused the connection. The deadline has AMPLE remaining time,
-    ;; so the clone failing is NOT an expiry — it is a genuine error that
-    ;; must propagate so the caller can diagnose it instead of silently
-    ;; writing it off as an expired window.
+    ;; so the clone failing is NOT an expiry \u2014 it is a genuine error that
+    ;; must propagate OUT OF `within` so its caller can classify and report it.
+    ;; The PUBLIC contract is asserted separately, below.
     (let [reads     (atom 0)
           transport (reify Transport
                       (recv [_ _timeout] (swap! reads inc) nil)
@@ -164,8 +164,8 @@
   (testing "a transport that fails on send with plenty of time left propagates the error"
     ;; The check is: was the deadline genuinely spent when the throw
     ;; happened? If not, it is a transport error regardless of the
-    ;; deadline value — the throw happens inside the clone attempt and
-    ;; must escape so the caller can diagnose.
+    ;; deadline value \u2014 the throw happens inside the clone attempt and
+    ;; must escape `within` so the caller can classify it.
     (let [reads     (atom 0)
           transport (reify Transport
                       (recv [_ _timeout] (swap! reads inc) nil)
@@ -178,7 +178,7 @@
                       (catch Exception e
                         (and (instance? clojure.lang.ExceptionInfo e)
                              (= "refused" (.getMessage e)))))]
-      (testing "5 seconds remaining — the exception is transport failure, not expiry"
+      (testing "5 seconds remaining \u2014 the exception is transport failure, not expiry"
         (is (true? thrown?))))))
 
 (deftest a-genuine-transport-failure-with-a-recently-spent-deadline-is-still-spent
@@ -257,3 +257,88 @@
   (testing "a conn with no :transport is returned as-is even with a live deadline"
     (let [conn {:client :c}]
       (is (identical? conn (#'nrepl-chan/within conn (+ (System/currentTimeMillis) 5000)))))))
+
+(deftest a-genuine-public-transport-failure-returns-a-typed-result
+  (testing "the PUBLIC bind-runtime! returns :cljs-eval/transport-failed rather than throwing"
+    ;; The defect this branch closes: `within` is evaluated in ARGUMENT position
+    ;; of eval-clj, outside that call's try, so a clone that throws on a genuine
+    ;; transport fault escaped find-runtime and therefore escaped the public
+    ;; port. The port promises a Result, so it must ANSWER.
+    (let [reads     (atom 0)
+          transport (reify Transport
+                      (recv [_ _timeout] (swap! reads inc) nil)
+                      (recv [this] (.recv ^Transport this 0))
+                      (send [_ _msg] (throw (ex-info "broken pipe" {}))))
+          chan      (channel transport)
+          res       (try
+                      (ports/bind-runtime! chan :app "TOKEN" 5000)
+                      (catch Throwable _ ::escaped))]
+      (testing "it returned a Result instead of letting anything escape"
+        (is (not= ::escaped res) "an exception escaped the public port")
+        (is (map? res)))
+      (testing "the Result is an error, typed as a transport failure"
+        (is (r/err? res) (pr-str res))
+        (is (= :cljs-eval/transport-failed (:error res)) (pr-str res)))
+      (testing "the ORIGINAL cause is preserved, not a generic mask"
+        (is (= "broken pipe" (:cause res)) (pr-str res)))
+      (testing "no pin was written by a bind that never completed"
+        (is (nil? (ports/pinned-runtime chan)))))))
+
+(deftest a-send-failure-crossed-by-the-deadline-is-still-a-transport-failure
+  (testing "classification follows the OBSERVED source, not a post-hoc clock read"
+    ;; The send itself burns `cost-ms` and THEN throws, so by the time `within`
+    ;; catches, the clock has crossed the deadline. Comparing the clock would
+    ;; label this an expired window -- but the window did not deny the read: the
+    ;; transport broke. A send failure must never be relabelled.
+    ;;
+    ;; The deadline is deliberately COMFORTABLE (2 s) so the clone is never
+    ;; refused for lack of time on a busy JVM; only the send itself outlives it,
+    ;; by burning `cost-ms` (2.5 s) on the clock. `sends` proves the send was
+    ;; actually attempted, so a fixture that failed earlier cannot pass this
+    ;; test by accident.
+    (let [cost-ms   2500
+          sends     (atom 0)
+          transport (reify Transport
+                      (recv [_ _timeout] nil)
+                      (recv [this] (.recv ^Transport this 0))
+                      (send [_ _msg]
+                        (swap! sends inc)
+                        (Thread/sleep (long cost-ms))
+                        (throw (ex-info "socket reset" {}))))
+          chan      (channel transport)
+          res       (try
+                      (ports/bind-runtime! chan :app "TOKEN" 2000)
+                      (catch Throwable _ ::escaped))]
+      (testing "the send was really attempted"
+        (is (pos? @sends) "no send reached the transport, so this proves nothing"))
+      (testing "the port still answered with a Result"
+        (is (not= ::escaped res) "an exception escaped the public port"))
+      (testing "and it is a TRANSPORT failure, never a deadline refusal"
+        (is (= :cljs-eval/transport-failed (:error res)) (pr-str res))
+        (is (not= :cljs-eval/bind-deadline (:error res)) (pr-str res))
+        (is (= "socket reset" (:cause res)) (pr-str res)))
+      (testing "a broken transport pinned nothing"
+        (is (nil? (ports/pinned-runtime chan)))))))
+
+(deftest a-deadline-refused-clone-is-typed-and-reads-nothing
+  (testing "a spent budget is named :bind-deadline, distinct from a transport failure"
+    ;; The companion to the public transport test above. Here NOTHING is broken:
+    ;; the transport is inert and healthy, the budget is simply spent. The two
+    ;; outcomes must not collapse into one, because they need different fixes --
+    ;; a stalled page versus a broken socket.
+    (let [{:keys [reads queue transport]} (counting-transport)
+          chan (channel transport)
+          res  (try
+                  (ports/bind-runtime! chan :app "TOKEN" -1)
+                  (catch Throwable _ ::escaped))]
+      (testing "it answered with a Result rather than throwing"
+        (is (not= ::escaped res) "an exception escaped the public port"))
+      (testing "typed as a deadline refusal, NOT as a transport failure"
+        (is (= :cljs-eval/bind-deadline (:error res)) (pr-str res))
+        (is (not= :cljs-eval/transport-failed (:error res)) (pr-str res)))
+      (testing "zero response reads: a spent window reads nothing at all"
+        (is (zero? @reads) (str @reads " read(s) were issued")))
+      (testing "no late frame was consumed from the transport"
+        (is (zero? (count @queue))))
+      (testing "and nothing was pinned"
+        (is (nil? (ports/pinned-runtime chan)))))))
