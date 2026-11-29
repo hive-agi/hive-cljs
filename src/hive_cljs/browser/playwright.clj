@@ -378,59 +378,88 @@
 (defn- now-ms ^long [] (System/currentTimeMillis))
 
 (defn- witness-record!
-  "Append one observation to `events` unless the buffer is already full.
+  "Append one observation to `events`, keyed by Playwright's own request identity.
 
-   Only the four facts `hive-cljs.network` compares are kept — method, url,
-   status and time — plus Playwright's monotonic request identity as the
-   correlation id. NO headers and NO bodies are read here, so a recorder can
-   never hold a credential, and nothing downstream can print one."
-  [events limit seq! ^Request req status at]
-  (swap! events
-         (fn [evs]
-           (if (>= (count evs) limit)
-             evs
-             (conj evs {:request/id     (.getAndIncrement ^AtomicLong seq!)
-                        :request/method (.method req)
-                        :request/url    (.url req)
-                        :response/status status
-                        :at             at}))))
+   ONE request reaches this recorder TWICE \u2014 when the page sends it, and when
+   the response arrives \u2014 and the two are ONE observation. Recording them
+   separately counted a single request twice in `:visited`, and, because each
+   took its own correlation id, could report `no response` for a request the
+   server had already answered with a status the declaration wanted: the send
+   event (nil status) sorted first and won. `ids` maps the Request to the id its
+   first event took, so the response UPGRADES that event in place.
+
+   `:at` stays the moment the PAGE SENT the request, not the moment it was
+   answered: that is when the observation happened, and it is what the capture
+   window is measured against.
+
+   Only the four facts `hive-cljs.network` compares are kept \u2014 method, url,
+   status and time \u2014 plus that id as the correlation id. NO headers and NO
+   bodies are read here, so a recorder can never hold a credential, and nothing
+   downstream can print one."
+  [events limit seq! ids ^Request req status at]
+  (locking ids
+    (if-some [id (.get ^IdentityHashMap ids req)]
+      (swap! events
+             (fn [evs]
+               (mapv (fn [e] (if (= id (:request/id e))
+                               (assoc e :response/status status)
+                               e))
+                     evs)))
+      (when (< (count @events) limit)
+        (let [id (.getAndIncrement ^AtomicLong seq!)]
+          (.put ^IdentityHashMap ids req id)
+          (swap! events conj {:request/id     id
+                              :request/method (.method req)
+                              :request/url    (.url req)
+                              :response/status status
+                              :at             at})))))
   nil)
 
 (defn- response-observer
-  "A Playwright Response consumer recording the request it answers."
-  [events ^long limit seq!]
+  "A Playwright Response consumer recording the request it answers.
+
+   It UPGRADES the event that request already recorded rather than appending a
+   second observation of the same request \u2014 see `witness-record!`."
+  [events limit seq! ids]
   (reify Consumer
     (accept [_ resp]
       (let [^Response resp resp]
-        (witness-record! events limit seq! (.request resp) (.status resp) (now-ms))))))
+        (witness-record! events limit seq! ids (.request resp) (.status resp) (now-ms))))))
 
 (defn- request-observer
   "A Playwright Request consumer recording a request that got no response yet.
 
    Recorded with a `nil` status so a request that was sent and then failed (a
-   refused connection, an aborted fetch) still appears in the capture — the
+   refused connection, an aborted fetch) still appears in the capture \u2014 the
    difference between `the page sent nothing` and `the page sent a request the
-   server never answered` is the whole point of a bounded window."
-  [events ^long limit seq!]
+   server never answered` is the whole point of a bounded window. When a
+   response does arrive it upgrades this very event, never adds a second one."
+  [events limit seq! ids]
   (reify Consumer
     (accept [_ req]
       (let [^Request req req]
-        (witness-record! events limit seq! req nil (now-ms))))))
+        (witness-record! events limit seq! ids req nil (now-ms))))))
 
 (defn- arm-on-page!
   "Attach the two listeners to `page`, bounded by `limit` observations.
 
-   Returns the arm state the session keeps. `off-request`/`off-response` in
-   `disarm!` is what makes cleanup bounded: closing the session closes the
-   page, but an explicit detach is what a long-lived headed session needs."
-  [^Page page ^long limit]
+   `ids` joins a Playwright Request to the event it already recorded, so the
+   response to that request upgrades the event instead of appending a second
+   observation of one request.
+
+   Returns the arm state the session keeps. Detaching through
+   `disarm-from-page!` is what makes cleanup bounded: closing the session
+   closes the page, but an explicit detach is what a long-lived headed session
+   needs."
+  [^Page page limit]
   (let [events (atom [])
         seq!   (AtomicLong. 0)
-        on-req (request-observer events limit seq!)
-        on-res (response-observer events limit seq!)]
+        ids    (IdentityHashMap.)
+        on-req (request-observer events limit seq! ids)
+        on-res (response-observer events limit seq! ids)]
     (.onRequest page on-req)
     (.onResponse page on-res)
-    {:events events :limit limit :seq seq! :armed-at (now-ms)
+    {:events events :limit limit :seq seq! :ids ids :armed-at (now-ms)
      :on-request on-req :on-response on-res}))
 
 (defn- disarm-from-page!
