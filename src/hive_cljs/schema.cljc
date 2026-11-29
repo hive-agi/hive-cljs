@@ -200,7 +200,7 @@
   "An absolute http(s) ORIGIN a browser request is expected to address, e.g.
    `http://localhost:8280`. A scheme and authority and nothing else: a path
    belongs in `:path`, and a query string is never part of an identity."
-  [:re #"(?i)^https?://[^/?#]+$"])
+  [:re #"^[hH][tT][tT][pP][sS]?://[^/?#]+$"])
 
 (def WitnessPath
   "The path of a browser request, without a query string or fragment.
@@ -569,7 +569,8 @@
        [:request/path {:optional true} WitnessPath]
        [:request/status {:optional true} [:maybe [:int {:min 100 :max 599}]]]
        [:request/at {:optional true} Millis]
-       [:request/correlation {:optional true} [:int {:min 0}]]]]
+       [:request/correlation {:optional true} [:int {:min 0}]]
+       [:response/record {:optional true} ResponseRecord]]]
      [:witness/capture {:optional true}
       [:map {:closed true}
        [:window-ms {:optional true} [:int {:min 1 :max 600000}]]

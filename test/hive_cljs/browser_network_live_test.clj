@@ -3,7 +3,9 @@
             [hive-cljs.browser.playwright :as pw]
             [hive-cljs.network :as net]
             [hive-cljs.ports :as ports]
-            [hive-dsl.result :as r])
+            [hive-cljs.schema :as s]
+            [hive-dsl.result :as r]
+            [malli.core :as m])
   (:import [com.microsoft.playwright Page Route Route$FulfillOptions]
            [java.util.function Consumer]))
 
@@ -109,6 +111,9 @@
             (let [events (:ok (ports/witness-events drv ses token))
                   witness (net/judge (net/normalize-arm spec armed-at) events)]
               (is (= :ok (:witness/observed witness)))
+              (is (m/validate s/StepResult
+                              {:step/index 0 :step/kind :expect-request
+                               :step/state :pass :step/witness witness}))
               (is (= (when projection {:record/id record-id :record/version version})
                      (get-in witness [:witness/request :response/record])))
               (is (not-any? :response/record (filter #(= "GET" (:request/method %)) events)))
