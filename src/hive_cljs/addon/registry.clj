@@ -28,6 +28,9 @@
    "eval"         {:fn h/eval-cljs
                    :doc "Evaluate ClojureScript in a build's running runtime"
                    :params [:build :code]}
+   "actions events" {:fn h/actions-events
+                      :doc "Extract re-frame event edges from project-relative .cljs files"
+                      :params [:action_paths]}
    "coverage"     {:fn h/coverage
                    :doc "Coverage over the project's own ClojureScript, worst namespace first"
                    :params [:filter]}
@@ -155,6 +158,8 @@
                   :description "Project root holding hive-cljs.edn (defaults to cwd)"}
      "build"     {:type "string" :description "shadow-cljs build id, e.g. 'app'"}
      "code"      {:type "string" :description "ClojureScript source for 'eval'"}
+     "action_paths" {:type "array" :items {:type "string"}
+                     :description "Project-relative .cljs paths for 'actions events'"}
      "scenario"  {:type "string" :description "Scenario id for 'e2e run'"}
      "tags"      {:type "string" :description "Comma-separated tags for 'e2e run'"}
      "depth"     {:type "string" :description "Search depth for 'e2e run-all' (default 3)"}
