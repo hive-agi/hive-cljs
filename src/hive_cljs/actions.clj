@@ -26,26 +26,136 @@
      (second uri)
      uri)))
 
-(defn- result-expressions [form]
+(def ^:private effect-keys [:dispatch :dispatch-n :http-xhrio])
+(def ^:private http-methods #{:get :post :put :patch :delete :head :options})
+
+(defn- core-name [op]
+  (when (and (symbol? op) (contains? #{nil "cljs.core" "clojure.core"} (namespace op)))
+    (name op)))
+
+(defn- source-definitions [snapshots]
+  (group-by :id
+            (for [{:keys [forms] :as snapshot} snapshots
+                  [op id :as definition] (filter seq? forms)
+                  :when (and (#{"def" "defn" "defn-"} (core-name op)) (simple-symbol? id))]
+              {:id (symbol (str (:namespace snapshot)) (name id))
+               :definition definition :snapshot snapshot})))
+
+(defn- core-call? [{:keys [locals snapshot definitions]} op name]
+  (and (= name (core-name op))
+       (or (namespace op)
+           (and (not (contains? locals op))
+                (not (contains? (:referred snapshot) op))
+                (not (contains? definitions (source/qualified-symbol snapshot op)))))))
+
+(defn- bound-pattern [{:keys [locals] :as ctx} binding init]
+  (let [symbols (filter symbol? (tree-seq coll? seq binding))
+        fields (when (and (map? binding) (every? simple-symbol? (keys binding))
+                          (every? keyword? (vals binding)))
+                 (into {} (map (fn [[local field]]
+                                 [local {:init init :field field :locals locals}]))
+                       binding))]
+    (assoc ctx :locals (merge locals (zipmap symbols (repeat nil)) fields))))
+
+(defn- literal-truth [form]
+  (cond
+    (or (nil? form) (false? form)) false
+    (or (true? form) (keyword? form) (string? form) (number? form) (char? form)) true
+    :else ::unresolved))
+
+(defn- conditional-branches [op [test then else]]
+  (let [[truthy falsey] (if (= "if-not" op) [else then] [then else])]
+    (case (literal-truth test)
+      true [truthy]
+      false [falsey]
+      [then else])))
+
+(defn- literal-returns [ctx form]
+  (if (or (map? form) (nil? form))
+    [form]
+    (let [[op & args] (when (seq? form) form)]
+      (cond
+        (core-call? ctx op "let")
+        (literal-returns (reduce (fn [c [binding value]] (bound-pattern c binding value))
+                                 ctx (partition 2 (first args)))
+                         (last args))
+
+        (or (core-call? ctx op "if") (core-call? ctx op "if-not"))
+        (mapcat #(literal-returns ctx %) (conditional-branches (core-name op) args))
+
+        :else [::unresolved]))))
+
+(defn- guarded-method
+  "Find a single literal method on the request selected by the same guard."
+  [{:keys [locals snapshot definitions] :as ctx} guard method]
+  (when (and (symbol? guard) (seq? method) (= (list :method guard) method))
+    (let [{:keys [init field] origin :locals} (get locals guard)
+          [producer & arguments] (when (seq? init) init)
+          matches (when-not (contains? origin producer)
+                    (get definitions (source/qualified-symbol snapshot producer)))
+          {:keys [definition snapshot]} (first matches)
+          [params & body] (drop-while #(or (string? %) (map? %)) (drop 2 definition))]
+      (when (and field (= 1 (count matches))
+                 (#{"defn" "defn-"} (core-name (first definition)))
+                 (vector? params) (not-any? #{'&} params)
+                 (= (count params) (count arguments)))
+        (let [returns (literal-returns (bound-pattern (assoc ctx :snapshot snapshot :locals {}) params nil)
+                                       (last body))]
+          (when (every? #(or (nil? %) (map? %)) returns)
+            (let [requests (filter identity (map field returns))
+                  methods (into #{} (map :method) requests)]
+              (when (and (every? map? requests) (= 1 (count methods)))
+                (http-methods (first methods))))))))))
+
+(defn- guarded-assoc [ctx [base guard step & extra]]
+  (let [[assoc-op & pairs] (when (seq? step) step)]
+    (if (and (map? base) (empty? extra) (core-call? ctx assoc-op "assoc")
+             (seq pairs) (even? (count pairs)) (every? keyword? (take-nth 2 pairs)))
+      (let [changed (reduce (fn [result [key value]]
+                              (if-let [method (and (= :http-xhrio key) (map? value)
+                                                   (guarded-method ctx guard (:method value)))]
+                                (assoc result key (assoc value :method method))
+                                (assoc result key value)))
+                            base (partition 2 pairs))]
+        (case (literal-truth guard)
+          false [base]
+          true [changed]
+          [base changed]))
+      [::unresolved])))
+
+(defn- result-expressions [form ctx]
   (if-not (seq? form)
     [form]
     (let [[op & args] form
-          core-form? (and (symbol? op) (contains? #{nil "cljs.core" "clojure.core"} (namespace op)))]
-      (case (when core-form? (name op))
-        ("fn" "fn*" "do" "let" "let*" "loop" "loop*" "when" "when-let" "when-some")
-        (result-expressions (last args))
-        ("if" "if-not" "if-let" "if-some")
-        (mapcat result-expressions (rest args))
-        "cond"
-        (mapcat result-expressions (take-nth 2 (rest args)))
-        "case"
-        (mapcat (fn [[test value :as pair]]
-                  (result-expressions (if (= 1 (count pair)) test value)))
-                (partition-all 2 (rest args)))
-        [::unresolved]))))
+          op-name (core-name op)
+          name (when (and op-name (core-call? ctx op op-name)) op-name)
+          nested #(result-expressions % ctx)
+          [binding] (when (vector? (first args)) (first args))]
+      (case name
+        ("fn" "fn*")
+        (result-expressions (last args)
+                            (bound-pattern ctx (if (symbol? (first args)) (second args) (first args)) nil))
 
-(def ^:private effect-keys [:dispatch :dispatch-n :http-xhrio])
-(def ^:private http-methods #{:get :post :put :patch :delete :head :options})
+        ("let" "let*")
+        (result-expressions (last args)
+                            (reduce (fn [c [binding value]] (bound-pattern c binding value))
+                                    ctx (partition 2 (first args))))
+
+        ("loop" "loop*")
+        (let [bindings (mapv first (partition 2 (first args)))]
+          (result-expressions (last args) (bound-pattern ctx bindings nil)))
+
+        ("if" "if-not") (mapcat nested (conditional-branches name args))
+        ("if-let" "if-some") (concat (result-expressions (second args) (bound-pattern ctx binding nil))
+                                    (nested (nth args 2 nil)))
+        ("when-let" "when-some") (result-expressions (last args) (bound-pattern ctx binding nil))
+        "when" (when-not (false? (literal-truth (first args))) (nested (last args)))
+        "do" (nested (last args))
+        "cond" (mapcat nested (take-nth 2 (rest args)))
+        "case" (mapcat (fn [[test value :as pair]] (nested (if (= 1 (count pair)) test value)))
+                       (partition-all 2 (rest args)))
+        "cond->" (guarded-assoc ctx args)
+        [::unresolved]))))
 
 (defn- effects [expression]
   (cond
@@ -95,8 +205,9 @@
     ::unresolved
     (update event :unresolved conj payload)))
 
-(defn- event-rows [{:keys [forms source] :as bindings}]
-  (let [relative (:file source)]
+(defn- event-rows [definitions {:keys [forms source] :as bindings}]
+  (let [relative (:file source)
+        ctx {:snapshot bindings :definitions definitions :locals {}}]
     (for [[op id :as form] (filter seq? forms)
           :let [registration (source/qualified-symbol bindings op)]
           :when (#{'re-frame.core/reg-event-fx 're-frame.core/reg-event-db} registration)
@@ -104,14 +215,15 @@
                          :http [] :dispatch [] :unresolved []}
                 event (if (= 're-frame.core/reg-event-fx registration)
                         (reduce collect-effect initial
-                                (mapcat effects (result-expressions (last form))))
+                                (mapcat effects (result-expressions (last form) ctx)))
                         initial)]]
        [(when (keyword? id) id)
         (reduce (fn [m k] (update m k #(vec (distinct %))))
                 event [:dispatch :http :unresolved])])))
 
 (defn- event-graph [snapshots]
-  (let [found (mapcat event-rows snapshots)
+  (let [definitions (source-definitions snapshots)
+        found (mapcat #(event-rows definitions %) snapshots)
         named (filter first found)
         duplicate-ids (into (sorted-set)
                             (keep (fn [[id rows]] (when (next rows) id)))

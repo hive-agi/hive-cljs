@@ -64,6 +64,74 @@
         (is (= [:http-xhrio] (:unresolved (:demo.events/dynamic events))))
         (is (= ["events.cljs"] (mapv :file unresolved-registrations)))))))
 
+(deftest guarded-association-projects-a-method-from-pinned-source
+  (with-source "(ns demo.events
+  (:require [re-frame.core :as rf] [demo.view-model :as vm]))
+(rf/reg-event-fx ::save
+  (fn [{:keys [db]} _]
+    (let [{request :request} (vm/save db)]
+      (cond-> {:db db}
+        request (assoc :http-xhrio {:method (:method request)
+                                    :uri (str \"/api/flowers/items/\" (:item-id request))
+                                    :on-success [::saved]})))))
+(rf/reg-event-fx ::ambiguous
+  (fn [_ _]
+    (let [{request :request} (vm/ambiguous)]
+      (cond-> {} request (assoc :http-xhrio {:method (:method request) :uri \"/ambiguous\"})))))
+(rf/reg-event-fx ::shadowed
+  (fn [_ _]
+    (let [{request :request} (vm/save {})
+          request (computed-request)]
+      (cond-> {} request (assoc :http-xhrio {:method (:method request) :uri \"/shadowed\"})))))
+(rf/reg-event-fx ::loop-request
+  (fn [_ _]
+    (loop [{request :request} (vm/save {})]
+      (if retry?
+        (recur (computed-request))
+        (cond-> {} request (assoc :http-xhrio {:method (:method request) :uri \"/loop\"}))))))
+(rf/reg-event-fx ::shadowed-assoc
+  (fn [_ _]
+    (let [assoc opaque]
+      (cond-> {} true (assoc :http-xhrio {:method :delete :uri \"/opaque\"})))))
+(rf/reg-event-fx ::vector-method
+  (fn [_ _]
+    (let [{request :request} (vm/save {})]
+      (cond-> {} request (assoc :http-xhrio {:method [:method request] :uri \"/vector\"})))))
+(rf/reg-event-fx ::never
+  (fn [_ _]
+    (cond-> {} false (assoc :http-xhrio {:method :delete :uri \"/never\"}))))"
+    (fn [root _]
+      (let [file (io/file root "view_model.cljc")]
+        (try
+          (spit file "(ns demo.view-model)
+(defn save [db]
+  (let [id (:id db)]
+    (if id {:request {:method :put :item-id id}} {:db db})))
+(defn ambiguous []
+  (if data-dependent? {:request {:method :put}} {:request {:method :delete}}))")
+          (let [answer (event-command root ["events.cljs" "view_model.cljc"])
+                {:keys [events sources]} (:ok answer)]
+            (is (r/ok? answer) (pr-str answer))
+            (is (= ["events.cljs" "view_model.cljc"] (mapv :file sources)))
+            (is (= [{:method :put :path ["/api/flowers/items/" :param]}]
+                   (get-in events [:demo.events/save :http])))
+            (is (= [:demo.events/saved] (get-in events [:demo.events/save :dispatch])))
+            (is (empty? (get-in events [:demo.events/save :unresolved])))
+            (doseq [event [:demo.events/ambiguous :demo.events/shadowed :demo.events/vector-method]]
+              (is (empty? (get-in events [event :http])))
+              (is (= [:http-xhrio] (get-in events [event :unresolved]))))
+            (is (empty? (get-in events [:demo.events/loop-request :http])))
+            (is (some #{:http-xhrio} (get-in events [:demo.events/loop-request :unresolved])))
+            (is (empty? (get-in events [:demo.events/shadowed-assoc :http])))
+            (is (= [:handler] (get-in events [:demo.events/shadowed-assoc :unresolved])))
+            (is (empty? (get-in events [:demo.events/never :http])))
+            (is (empty? (get-in events [:demo.events/never :unresolved]))))
+          (let [without-producer (:ok (event-command root ["events.cljs"]))]
+            (is (empty? (get-in without-producer [:events :demo.events/save :http])))
+            (is (= [:http-xhrio] (get-in without-producer [:events :demo.events/save :unresolved]))))
+          (finally
+            (io/delete-file file true)))))))
+
 (deftest source-refusal-preserves-the-evidence-boundary
   (testing "source is parsed with read time evaluation disabled"
     (with-source "(ns demo.unreadable) #=(+ 1 2)"
