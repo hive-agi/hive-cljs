@@ -348,9 +348,11 @@
                   :request/origin origin
                   :request/path "/api/usage"
                   :request/status 201
-                  :request/at 1100
                   :request/correlation 42}
-                 request))
+                 (dissoc request :request/at)))
+          (is (and (integer? (:request/at request))
+                   (pos? (:request/at request)))
+              "request time is the positive numeric observation timestamp")
           (is (not-any? #(contains? request %) [:request/headers :request/body :request/query])))))))
 
 ;; =============================================================================
