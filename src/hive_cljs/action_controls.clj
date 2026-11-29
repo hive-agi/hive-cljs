@@ -142,11 +142,17 @@
           [(gap ctx form :opaque-handler-call {})])))))
 
 (defn- handler-results [ctx handler]
-  (let [[op params & body] (when (seq? handler) handler)]
-    (if (and (#{"fn" "fn*"} (core-op op)) (vector? params))
-      (let [local (reduce (fn [c param] (bind-value c param nil nil)) ctx params)]
-        (mapcat #(dispatch-results local %) body))
-      [(gap ctx handler :opaque-handler {})])))
+  (loop [scope ctx
+         form handler]
+    (if-let [{value :form origin :context} (when (symbol? form)
+                                           (get (:locals scope) form))]
+      (recur origin value)
+      (when (some? form)
+        (let [[op params & body] (when (seq? form) form)]
+          (if (and (#{"fn" "fn*"} (core-op op)) (vector? params))
+            (let [local (reduce (fn [c param] (bind-value c param nil nil)) scope params)]
+              (mapcat #(dispatch-results local %) body))
+            [(gap scope form :opaque-handler {})]))))))
 
 (defn- control-rows [ctx path attrs children]
   (when-not (true? (:disabled attrs))

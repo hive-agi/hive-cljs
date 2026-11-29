@@ -106,6 +106,52 @@
           (is (= [{:method :post :path "/api/flowers"}]
                  (get-in events [:flowers/submit :http]))))))))
 
+(deftest mounted-component-handlers-follow-the-caller-binding
+  (with-sources
+    (fn [params]
+      (let [path (io/file (:directory params) "flowers.cljs")
+            params (assoc params :action_route_ids ["flowers"])
+            observe (fn [callback]
+                      (spit path (str "(ns demo.flowers
+  (:require [re-frame.core :as rf :refer [dispatch]] [demo.panel :as panel]))
+(defn index []
+  (let [dispatch (fn [_] nil)]
+    [panel/show "
+                                      callback
+                                      "]))
+(rf/reg-event-fx :flowers/save-item-create
+  (fn [_ _] {:http-xhrio {:method :post :uri \"/api/flowers\"}}))"))
+                      (let [result (registry/dispatch params)]
+                        (is (r/ok? result) (pr-str result))
+                        (:ok result)))]
+        (spit (io/file (:directory params) "panel.cljs")
+              "(ns demo.panel)
+(defn actions-footer [on-close on-confirm]
+  (let [callback on-confirm]
+    [:div
+     [:button {:on-click callback} \"Cadastrar\"]
+     [:button {:on-click on-close} \"Voltar\"]]))
+(defn show [on-confirm] [actions-footer nil on-confirm])")
+        (let [{:keys [controls unresolved-controls]}
+              (observe "#(rf/dispatch [:flowers/save-item-create])")]
+          (is (= [{:label "Cadastrar" :dispatch [:flowers/save-item-create]}]
+                 (mapv #(select-keys % [:label :dispatch]) controls)))
+          (is (= [{:file "flowers.cljs" :qn 'demo.flowers/index}]
+                 (mapv #(select-keys (:src %) [:file :qn]) controls)))
+          (is (empty? unresolved-controls)))
+        (let [{:keys [controls unresolved-controls events]} (observe "nil")]
+          (is (empty? controls))
+          (is (empty? unresolved-controls))
+          (is (= [{:method :post :path "/api/flowers"}]
+                 (get-in events [:flowers/save-item-create :http]))))
+        (let [{:keys [controls unresolved-controls]} (observe "(choose-handler)")]
+          (is (empty? controls))
+          (is (= [:opaque-handler] (mapv :reason unresolved-controls))))
+        (let [{:keys [controls unresolved-controls]}
+              (observe "#(dispatch [:flowers/save-item-create])")]
+          (is (empty? controls))
+          (is (= [:opaque-handler-call] (mapv :reason unresolved-controls))))))))
+
 (deftest conditional-handlers-keep-reachable-dispatch
   (with-sources
     (fn [params]
