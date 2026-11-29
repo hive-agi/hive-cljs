@@ -72,6 +72,51 @@
               (is (= :ok (:evidence/observed e)))))))
       (finally (ports/close-session! drv ses)))))
 
+(deftest chromium-projects-a-record-from-the-selected-response-only
+  (let [[drv ses] (open)
+        ^Page page (:page ses)
+        record-id "197ccb26-8598-480e-956d-2eac004db994"
+        version "2026-11-29T12:00:00.123456Z"
+        unrelated-id "93fdd712-ecc6-46b6-983d-3a5144e79db3"
+        project {:id-field "id" :version-field "updated_at"}
+        spec {:check-id :live/record :method :post :origin origin
+              :path "/api/usage" :status 201}
+        respond! (fn [path id instant]
+                   (.route page (str "**" path)
+                           (reify Consumer
+                             (accept [_ rt]
+                               (.fulfill ^Route rt
+                                         (-> (Route$FulfillOptions.)
+                                             (.setStatus 201)
+                                             (.setContentType "application/json")
+                                             (.setBody (str "{\"id\":\"" id
+                                                            "\",\"updated_at\":\"" instant
+                                                            "\",\"unrequested\":\"scratch-marker\"}"))))))))]
+    (try
+      (respond! "/api/unrelated" unrelated-id version)
+      (respond! "/api/usage" record-id "2026-11-29T09:00:00.123456-03:00")
+      (document! page)
+      (.navigate page (str origin "/"))
+      (doseq [projection [nil project]]
+        (let [spec (cond-> spec projection (assoc :response-record projection))
+              armed-at (System/currentTimeMillis)
+              token (:ok (ports/arm-witness! drv ses spec))]
+          (try
+            (.evaluate page "async () => {
+              await (await fetch('/api/unrelated')).text();
+              await (await fetch('/api/usage', {method: 'POST'})).text();
+            }")
+            (let [events (:ok (ports/witness-events drv ses token))
+                  witness (net/judge (net/normalize-arm spec armed-at) events)]
+              (is (= :ok (:witness/observed witness)))
+              (is (= (when projection {:record/id record-id :record/version version})
+                     (get-in witness [:witness/request :response/record])))
+              (is (not-any? :response/record (filter #(= "GET" (:request/method %)) events)))
+              (is (not (.contains (pr-str [events witness]) "scratch-marker")))
+              (is (not (.contains (pr-str [events witness]) unrelated-id))))
+            (finally (ports/disarm-witness! drv ses token)))))
+      (finally (ports/close-session! drv ses)))))
+
 (deftest a-disarmed-witness-cannot-produce-evidence-for-a-later-fetch
   (let [[drv ses] (open)
         ^Page page (:page ses)]

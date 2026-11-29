@@ -92,9 +92,9 @@
    records the app's own fetch/XHR as the browser emitted it, which is what
    `the click actually dispatched the call` means.
 
-   Deliberately small and deliberately blind to headers and bodies: a recorder
-   returns method, origin, path, status and a timestamp, never a header and
-   never a body, so no witness can read a credential back out."
+   A recorder returns method, origin, path, status and a timestamp. Opt-in
+   response projections add a validated UUID and version timestamp as
+   :response/record. Raw headers and payloads stay outside the report."
   (arm-witness! [this session spec]
     "Start recording from now, for the declaration `spec`
      (`schema/WitnessArm`). Returns a Result of an opaque watch token. Arming

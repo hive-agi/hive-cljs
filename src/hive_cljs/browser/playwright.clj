@@ -7,10 +7,12 @@
 
    `perform-op` is a multimethod keyed on :op/kind — a new browser step kind is
    a new defmethod."
-  (:require [clojure.java.io :as io]
+  (:require [clojure.data.json :as json]
+            [clojure.java.io :as io]
             [clojure.string :as str]
             [hive-cljs.dialect.probe :as probe]
             [hive-cljs.locator :as locator]
+            [hive-cljs.network :as net]
             [hive-cljs.ports :as ports]
             [hive-cljs.selector :as selector]
             [hive-dsl.result :as r])
@@ -18,8 +20,10 @@
             BrowserContext Page Page$ScreenshotOptions Locator Frame ElementHandle
             ConsoleMessage Request Response]
            [java.util.function Consumer]
+           [java.nio.charset StandardCharsets]
            [java.nio.file Paths]
-           [java.util IdentityHashMap]
+           [java.time Instant]
+           [java.util IdentityHashMap UUID]
            [java.util.concurrent.atomic AtomicLong]
 [com.microsoft.playwright Browser$NewContextOptions]))
 
@@ -415,16 +419,52 @@
                               :at             at})))))
   nil)
 
-(defn- response-observer
-  "A Playwright Response consumer recording the request it answers.
+(def ^:private response-record-byte-limit 16384)
 
-   It UPGRADES the event that request already recorded rather than appending a
-   second observation of the same request \u2014 see `witness-record!`."
-  [events limit seq! ids]
+(defn- project-record [{:keys [id-field version-field]} ^Response response]
+  (try
+    (let [media-type (some-> (.headerValue response "content-type")
+                             (str/split #";" 2) first str/trim str/lower-case)
+          size (some-> (.headerValue response "content-length") parse-long)]
+      (when (and (= "application/json" media-type)
+                 (or (nil? size) (<= size response-record-byte-limit)))
+        (let [body (.body response)]
+          (when (<= (alength body) response-record-byte-limit)
+            (let [payload (json/read-str (String. body StandardCharsets/UTF_8))
+                  id (get payload id-field)
+                  version (get payload version-field)]
+              (when (and (string? id) (string? version))
+                (let [uuid (str (UUID/fromString id))]
+                  (when (= uuid (str/lower-case id))
+                    {:record/id uuid :record/version (str (Instant/parse version))}))))))))
+    (catch Exception _ nil)))
+
+(defn- response-observer
+  "Upgrade the event recorded for this request. Opted-in matches defer decoding
+   until witness-events reads the capture outside the Playwright callback."
+  [events limit seq! ids projection]
   (reify Consumer
-    (accept [_ resp]
-      (let [^Response resp resp]
-        (witness-record! events limit seq! ids (.request resp) (.status resp) (now-ms))))))
+    (accept [_ response]
+      (let [^Response response response
+            req (.request response)
+            status (.status response)]
+        (witness-record! events limit seq! ids req status (now-ms))
+        (when (and projection (<= 200 status 299)
+                   (net/matches? (:match projection)
+                                 (net/normalize-event {:request/method (.method req)
+                                                       :request/url (.url req)})))
+          (when-some [id (.get ^IdentityHashMap ids req)]
+            (swap! (:responses projection) assoc id response)))))))
+
+(defn- recorded-witness-events [{:keys [events projection]}]
+  (let [responses (some-> projection :responses deref)]
+    (mapv (fn [event]
+            (if-let [response (get responses (:request/id event))]
+              (if-let [record (project-record (:fields projection) response)]
+                (assoc event :response/record record)
+                event)
+              event))
+          @events)))
 
 (defn- request-observer
   "A Playwright Request consumer recording a request that got no response yet.
@@ -451,15 +491,18 @@
    `disarm-from-page!` is what makes cleanup bounded: closing the session
    closes the page, but an explicit detach is what a long-lived headed session
    needs."
-  [^Page page limit]
+  [^Page page limit spec]
   (let [events (atom [])
         seq!   (AtomicLong. 0)
         ids    (IdentityHashMap.)
+        projection (when-let [fields (:response-record spec)]
+                     {:fields fields :match (net/normalize-arm spec) :responses (atom {})})
         on-req (request-observer events limit seq! ids)
-        on-res (response-observer events limit seq! ids)]
+        on-res (response-observer events limit seq! ids projection)]
     (.onRequest page on-req)
     (.onResponse page on-res)
     {:events events :limit limit :seq seq! :ids ids :armed-at (now-ms)
+     :projection projection
      :on-request on-req :on-response on-res}))
 
 (defn- disarm-from-page!
@@ -618,7 +661,7 @@
       (let [page (page-of session)
             limit (long (or (:limit spec) 256))
             token (random-uuid)
-            arm (arm-on-page! page limit)]
+            arm (arm-on-page! page limit spec)]
         (swap! arms assoc (arm-key session token) arm)
         (r/ok token))
       (catch Throwable e
@@ -627,7 +670,7 @@
   (witness-events [_ session token]
     (try
       (if-let [arm (get @arms (arm-key session token))]
-        (r/ok (vec @(:events arm)))
+        (r/ok (recorded-witness-events arm))
         (r/err :browser/witness-unknown-arm {:token token}))
       (catch Throwable e
         (r/err :browser/witness-read-failed {:cause (.getMessage e)}))))

@@ -98,16 +98,18 @@
   "One recorded browser event in the shape `judge` compares.
 
    The adapter hands over `{:request/method :request/url :response/status :at}`
-   plus whatever else it keeps for itself; anything not named here is dropped,
-   so a raw event can never leak a header or a body into a report."
+   and may carry a validated :response/record. All other fields are dropped."
   [event]
-  (let [{:keys [origin path]} (url-parts (:request/url event))]
-    {:event/method      (http-method (:request/method event))
-     :event/origin      origin
-     :event/path        path
-     :event/status      (:response/status event)
-     :event/at          (:at event)
-     :event/correlation (:request/id event)}))
+  (let [{:keys [origin path]} (url-parts (:request/url event))
+        record (:response/record event)]
+    (cond-> {:event/method      (http-method (:request/method event))
+             :event/origin      origin
+             :event/path        path
+             :event/status      (:response/status event)
+             :event/at          (:at event)
+             :event/correlation (:request/id event)}
+      (and record (m/validate s/ResponseRecord record))
+      (assoc :event/response-record record))))
 
 ;; =============================================================================
 ;; The declaration — what a scenario arms and later expects
@@ -188,10 +190,11 @@
    other would answer `when` with `which`, so a caller wanting a clock reading
    would silently get a sequence number. Absent when the adapter supplied none,
    so the shape stays stable for a recorder that keeps no ids."
-  [{:event/keys [method origin path status at correlation]}]
+  [{:event/keys [method origin path status at correlation response-record]}]
   (cond-> {:request/method method :request/origin origin :request/path path
            :request/status status :request/at at}
-    (some? correlation) (assoc :request/correlation correlation)))
+    (some? correlation) (assoc :request/correlation correlation)
+    response-record (assoc :response/record response-record)))
 
 (defn- capture-detail
   "One line about what the recorder actually saw. Takes COUNTS keyed the same

@@ -212,6 +212,18 @@
    plan and the diagnosis use, so a verdict joins back to its expectation."
   :keyword)
 
+(def ResponseRecordProjection
+  "Names the JSON fields used for a UUID and its version timestamp."
+  [:map {:closed true}
+   [:id-field [:string {:min 1 :max 80}]]
+   [:version-field [:string {:min 1 :max 80}]]])
+
+(def ResponseRecord
+  "The portable projection of a resource identity from a browser response."
+  [:map {:closed true}
+   [:record/id [:re #"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"]]
+   [:record/version [:re #"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z$"]]])
+
 (def WitnessArm
   "OPT-IN browser witness: watch the page's own traffic from this step onward.
 
@@ -219,9 +231,12 @@
    say which request. `:window-ms` bounds how long the recorder stays armed and
    `:limit` how many observations it keeps, so a long run cannot accumulate
    traffic indefinitely. `:want :absent` declares that the action must send
-   NOTHING — a client-side refusal is a claim like any other."
+   NOTHING — a client-side refusal is a claim like any other. On the exact
+   declared route, :response-record can observe a UUID and UTC timestamp from
+   the named JSON fields of a successful response."
   [:map {:closed true}
    [:check-id WitnessCheckId]
+   [:response-record {:optional true} ResponseRecordProjection]
    [:method {:optional true} HttpMethod]
    [:origin WitnessOrigin]
    [:path {:optional true} WitnessPath]
@@ -232,8 +247,8 @@
 (def RequestExpect
   "Assert on the traffic recorded since the matching `:arm-witness`.
 
-   The SAME keys as `WitnessArm` — one vocabulary, so an arm and its assertion
-   cannot drift. `:status` is the int or set of ints the response may carry, or
+   The request matcher uses the same keys as `WitnessArm`. Projection is
+   configured while arming. `:status` is the int or set of ints the response may carry, or
    absent to accept any response (or none: `the page sent it` and `the server
    liked it` are different claims, and a scenario says which it makes). Every
    key here is AUTHORED; nothing is derived from what was observed."
