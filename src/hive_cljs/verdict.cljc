@@ -102,7 +102,8 @@
            :step/kind  (:op/kind op)
            :step/state (or (:state outcome) :error)}
     (:detail outcome)     (assoc :step/detail (str (:detail outcome)))
-    (:elapsed-ms outcome) (assoc :step/elapsed-ms (:elapsed-ms outcome))))
+    (:elapsed-ms outcome) (assoc :step/elapsed-ms (:elapsed-ms outcome))
+    (:witness outcome)    (assoc :step/witness (:witness outcome))))
 
 (defn skipped-result
   [idx op reason]

@@ -279,11 +279,18 @@
     (is (= :skipped (:step/state (nth steps 4))) "later steps do not run")))
 
 (deftest a-driver-that-cannot-watch-is-incomplete-not-absent
-  (let [d (stub/driver stub/always-pass)   ; no IBrowserNetwork
-        rep (:ok (run-scenario d))]
+  (let [d (stub/driver stub/always-pass)
+        rep (:ok (run-scenario d))
+        result (nth (:run/steps rep) 3)
+        witness (:step/witness result)]
     (is (= :incomplete (:run/state rep))
         "an instrument that was never there proves nothing, and fails nothing")
-    (is (= :incomplete (:step/state (nth (:run/steps rep) 3))))))
+    (is (= :incomplete (:step/state result)))
+    (is (= :unavailable (:witness/observed witness)))
+    (is (= :browser (:witness/source witness)))
+    (is (= :flowers/usage-post (:witness/check-id witness)))
+    (is (nil? (:witness/request witness))
+        "an unavailable instrument supplies no request-shaped observation")))
 
 ;; =============================================================================
 ;; A Planos-style generated scenario — the shape the generator emits
@@ -291,8 +298,7 @@
 
 (deftest a-planos-generated-input-compiles-and-runs
   (testing "app declarations + served route inventory -> the same EDN the generator emits"
-    (let [;; what the generator knows: the control, the operation, the route it binds to
-          declared {:case/id :funeraria/record-usage
+    (let [declared {:case/id :funeraria/record-usage
                     :case/control :#save
                     :case/operation :flowers/record-usage
                     :case/route {:method :post :path "/api/usage"}
@@ -327,12 +333,25 @@
                (get-in planned [:plan/ops 1 :op/args 0 :check-id])))
         (is (= :flowers/usage-post
                (get-in planned [:plan/ops 3 :op/args 0 :check-id]))))
-      (testing "and it runs green against real traffic"
-        (let [d (witness-driver [(ev "POST" (str origin "/api/usage") 201 2)])
+      (testing "run-plan report preserves the normalized browser witness"
+        (let [d (witness-driver [(ev "POST" (str origin "/api/usage") 201 1100 42)])
               rep (:ok (boundary/run-plan! {:driver d
                                             :cljs-eval (stub/cljs-eval (constantly true))}
-                                           planned))]
-          (is (= :pass (:run/state rep)) (pr-str rep)))))))
+                                           planned))
+              witness (:step/witness (nth (:run/steps rep) 3))
+              request (:witness/request witness)]
+          (is (= :pass (:run/state rep)) (pr-str rep))
+          (is (= :flowers/usage-post (:witness/check-id witness)))
+          (is (= :browser (:witness/source witness)))
+          (is (= :ok (:witness/observed witness)))
+          (is (= {:request/method :post
+                  :request/origin origin
+                  :request/path "/api/usage"
+                  :request/status 201
+                  :request/at 1100
+                  :request/correlation 42}
+                 request))
+          (is (not-any? #(contains? request %) [:request/headers :request/body :request/query])))))))
 
 ;; =============================================================================
 ;; hive-test evidence shape

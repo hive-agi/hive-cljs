@@ -541,7 +541,34 @@
    [:step/kind :keyword]
    [:step/state StepState]
    [:step/detail {:optional true} :string]
-   [:step/elapsed-ms {:optional true} Millis]])
+   [:step/elapsed-ms {:optional true} Millis]
+   [:step/witness {:optional true}
+    [:map {:closed true}
+     [:witness/check-id {:optional true} [:maybe WitnessCheckId]]
+     [:witness/source {:optional true} [:enum :browser]]
+     [:witness/observed {:optional true} WitnessObserved]
+     [:witness/request {:optional true}
+      [:map {:closed true}
+       [:request/method {:optional true} HttpMethod]
+       [:request/origin {:optional true} WitnessOrigin]
+       [:request/path {:optional true} WitnessPath]
+       [:request/status {:optional true} [:maybe [:int {:min 100 :max 599}]]]
+       [:request/at {:optional true} Millis]
+       [:request/correlation {:optional true} [:int {:min 0}]]]]
+     [:witness/capture {:optional true}
+      [:map {:closed true}
+       [:window-ms {:optional true} [:int {:min 1 :max 600000}]]
+       [:visited {:optional true} [:int {:min 0}]]
+       [:matching {:optional true} [:int {:min 0}]]
+       [:unrelated {:optional true} [:int {:min 0}]]
+       [:dropped {:optional true} [:int {:min 0}]]]]
+     [:witness/expect {:optional true}
+      [:map {:closed true}
+       [:method {:optional true} [:maybe HttpMethod]]
+       [:origin {:optional true} WitnessOrigin]
+       [:path {:optional true} [:maybe WitnessPath]]
+       [:status {:optional true} [:maybe [:set [:int {:min 100 :max 599}]]]]]]
+     [:witness/detail {:optional true} :string]]]])
 
 (def RunState
   [:enum :pass :fail :error :incomplete])
