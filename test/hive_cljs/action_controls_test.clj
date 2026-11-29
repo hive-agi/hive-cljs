@@ -167,6 +167,35 @@
                  (mapv :dispatch (get-in (registry/dispatch params) [:ok :controls])))
               handler))))))
 
+(deftest negated-conditionals-follow-reachable-render-and-dispatch
+  (with-sources
+    (fn [params]
+      (spit (io/file (:directory params) "flowers.cljs")
+            "(ns demo.flowers (:require [re-frame.core :as rf]))
+(defn index []
+  [:main
+   (if-not true
+     [:button {:on-click #(rf/dispatch [:unreachable-render])}]
+     [:button {:on-click #(if-not nil
+                           (rf/dispatch [:flowers/submit])
+                           (rf/dispatch [:unreachable-handler]))}])
+   (cljs.core/if-not false
+     [:button {:on-click #(rf/dispatch [:negative])}]
+     [:button {:on-click #(rf/dispatch [:unreachable-positive])}])
+   (if-not allowed?
+     [:button {:on-click #(rf/dispatch [:when-denied])}]
+     [:button {:on-click #(rf/dispatch [:when-allowed])}])])
+(rf/reg-event-fx :flowers/submit
+  (fn [_ _] {:http-xhrio {:method :post :uri \"/api/flowers/counts\"}}))")
+      (let [result (registry/dispatch (assoc params :action_route_ids ["flowers"]))
+            {:keys [controls events unresolved-controls]} (:ok result)]
+        (is (r/ok? result) (pr-str result))
+        (is (= #{[:flowers/submit] [:negative] [:when-denied] [:when-allowed]}
+               (set (map :dispatch controls))))
+        (is (= [{:method :post :path "/api/flowers/counts"}]
+               (get-in events [:flowers/submit :http])))
+        (is (empty? unresolved-controls))))))
+
 (deftest shared-literal-route-source-is-supported
   (with-sources
     (fn [params]

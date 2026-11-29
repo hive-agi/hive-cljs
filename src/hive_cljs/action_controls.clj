@@ -66,11 +66,12 @@
   (or (nil? value) (boolean? value) (number? value)
       (string? value) (char? value) (keyword? value)))
 
-(defn- branch-bodies [test then else]
-  (cond
-    (or (false? test) (nil? test)) [else]
-    (literal-scalar? test) [then]
-    :else [then else]))
+(defn- branch-bodies [op [test then else]]
+  (let [[truthy falsey] (if (= "if-not" op) [else then] [then else])]
+    (cond
+      (or (false? test) (nil? test)) [falsey]
+      (literal-scalar? test) [truthy]
+      :else [then else])))
 
 (defn- cond-bodies [clauses]
   (when-let [[test body & more] (seq clauses)]
@@ -129,7 +130,7 @@
                            (into rows (dispatch-results scope value))])
                         [ctx []] (partition 2 (first args)))]
             (into observed (mapcat #(dispatch-results scope %) (rest args))))
-          "if" (mapcat #(dispatch-results ctx %) (apply branch-bodies (take 3 (concat args [nil]))))
+          ("if" "if-not") (mapcat #(dispatch-results ctx %) (branch-bodies op args))
           "when" (when-not (or (false? (first args)) (nil? (first args)))
                    (mapcat #(dispatch-results ctx %) (rest args)))
           ("if-let" "if-some" "when-let" "when-some")
@@ -214,7 +215,7 @@
     (let [[operator & args] form
           op (core-op operator)]
       (case op
-        "if" (rendered-forms ctx path (apply branch-bodies (take 3 (concat args [nil]))))
+        ("if" "if-not") (rendered-forms ctx path (branch-bodies op args))
         ("if-let" "if-some" "when-let" "when-some")
         (mapcat (fn [[index [scope body]]] (render scope (conj path index) (last body)))
                 (map-indexed vector (binding-branches ctx op args)))
