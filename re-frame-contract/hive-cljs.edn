@@ -1,0 +1,4 @@
+{:hive.cljs/builds {:test {:shadow/id :contract-test
+                             :command ["npx" "shadow-cljs" "compile" "test"]}}
+ :hive.cljs/e2e {:base-url "http://localhost:8280"
+                 :scenarios []}}
