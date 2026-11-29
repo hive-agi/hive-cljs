@@ -63,6 +63,10 @@
   [params]
   (system/doctor (root-of params)))
 
+(defn action-graph
+  [params]
+  (actions/graph-in-files (root-of params) (:action_paths params) params))
+
 (defn actions-events
   [params]
   (actions/events-in-files (root-of params) (:action_paths params)))
