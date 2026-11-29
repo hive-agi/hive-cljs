@@ -117,6 +117,36 @@
             (finally (ports/disarm-witness! drv ses token)))))
       (finally (ports/close-session! drv ses)))))
 
+(deftest chromium-capture-overflow-cannot-establish-absence-or-a-unique-match
+  (let [[drv ses] (open)
+        ^Page page (:page ses)]
+    (try
+      (serve! page "/api/unrelated" 200)
+      (serve! page "/api/usage" 201)
+      (document! page)
+      (.navigate page (str origin "/"))
+      (doseq [[want first-path]
+              [[:absent "/api/unrelated"] [:present "/api/usage"]]]
+        (let [spec {:check-id :live/overflow :method :post :origin origin
+                    :path "/api/usage" :want want :limit 1}
+              armed-at (System/currentTimeMillis)
+              token (:ok (ports/arm-witness! drv ses spec))]
+          (try
+            (.evaluate page
+                       "async (firstPath) => {
+                         await (await fetch(firstPath, {method: 'POST'})).text();
+                         await (await fetch('/api/usage', {method: 'POST'})).text();
+                       }"
+                       first-path)
+            (let [events (:ok (ports/witness-events drv ses token))
+                  witness (net/judge (net/normalize-arm spec armed-at) events)]
+              (is (= 1 (count events)))
+              (is (= 1 (get-in witness [:witness/capture :dropped])))
+              (is (= :unavailable (:witness/observed witness)) (pr-str witness))
+              (is (= :incomplete (:state (net/outcome witness)))))
+            (finally (ports/disarm-witness! drv ses token)))))
+      (finally (ports/close-session! drv ses)))))
+
 (deftest a-disarmed-witness-cannot-produce-evidence-for-a-later-fetch
   (let [[drv ses] (open)
         ^Page page (:page ses)]

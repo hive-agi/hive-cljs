@@ -103,8 +103,9 @@
 
   (witness-events [this session token]
     "The raw events recorded under `token`, in arrival order, as
-     `[{:request/method :request/url :response/status :at} ...]`. Reading is
-     idempotent — a scenario may witness the same arm more than once.")
+     `[{:request/method :request/url :response/status :at} ...]`. Vector metadata
+     may carry :witness/dropped, the recorder's count of omitted requests.
+     Reading is idempotent — a scenario may witness the same arm more than once.")
 
   (disarm-witness! [this session token]
     "Stop recording under `token` and drop what it buffered. Idempotent."))

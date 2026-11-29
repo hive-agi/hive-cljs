@@ -233,7 +233,8 @@
           evs     (mapv normalize-event (or events []))
           mine    (filterv #(in-window? armed %) evs)
           kept    (vec (take limit mine))
-          dropped (- (count mine) (count kept))
+          dropped (+ (- (count mine) (count kept))
+                     (or (:witness/dropped (meta events)) 0))
           matched (filterv #(matches? armed %) kept)
           others  (- (count kept) (count matched))
           hit     (first (sort-by :event/at matched))
@@ -262,6 +263,11 @@
                                       (name (:event/method hit)) " "
                                       (:event/origin hit) (:event/path hit)
                                       " (" (capture-detail capture) ")"))
+
+        (pos? dropped)
+        (assoc base
+               :witness/observed :unavailable
+               :witness/detail (str "the browser capture lost traffic (" (capture-detail capture) ")"))
 
         (= :absent (:witness/want armed))
         (assoc base

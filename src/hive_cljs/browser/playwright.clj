@@ -400,23 +400,26 @@
    status and time \u2014 plus that id as the correlation id. NO headers and NO
    bodies are read here, so a recorder can never hold a credential, and nothing
    downstream can print one."
-  [events limit seq! ids ^Request req status at]
+  [events dropped limit seq! ids ^Request req status at]
   (locking ids
     (if-some [id (.get ^IdentityHashMap ids req)]
-      (swap! events
-             (fn [evs]
-               (mapv (fn [e] (if (= id (:request/id e))
-                               (assoc e :response/status status)
-                               e))
-                     evs)))
-      (when (< (count @events) limit)
-        (let [id (.getAndIncrement ^AtomicLong seq!)]
-          (.put ^IdentityHashMap ids req id)
-          (swap! events conj {:request/id     id
-                              :request/method (.method req)
-                              :request/url    (.url req)
-                              :response/status status
-                              :at             at})))))
+      (when (some? status)
+        (swap! events
+               (fn [evs]
+                 (mapv (fn [e] (if (= id (:request/id e))
+                                 (assoc e :response/status status)
+                                 e))
+                       evs))))
+      (when (nil? status)
+        (if (< (count @events) limit)
+          (let [id (.getAndIncrement ^AtomicLong seq!)]
+            (.put ^IdentityHashMap ids req id)
+            (swap! events conj {:request/id id
+                                :request/method (.method req)
+                                :request/url (.url req)
+                                :response/status nil
+                                :at at}))
+          (swap! dropped inc)))))
   nil)
 
 (def ^:private response-record-byte-limit 16384)
@@ -442,13 +445,13 @@
 (defn- response-observer
   "Upgrade the event recorded for this request. Opted-in matches defer decoding
    until witness-events reads the capture outside the Playwright callback."
-  [events limit seq! ids projection]
+  [events dropped limit seq! ids projection]
   (reify Consumer
     (accept [_ response]
       (let [^Response response response
             req (.request response)
             status (.status response)]
-        (witness-record! events limit seq! ids req status (now-ms))
+        (witness-record! events dropped limit seq! ids req status (now-ms))
         (when (and projection (<= 200 status 299)
                    (net/matches? (:match projection)
                                  (net/normalize-event {:request/method (.method req)
@@ -456,15 +459,16 @@
           (when-some [id (.get ^IdentityHashMap ids req)]
             (swap! (:responses projection) assoc id response)))))))
 
-(defn- recorded-witness-events [{:keys [events projection]}]
-  (let [responses (some-> projection :responses deref)]
-    (mapv (fn [event]
-            (if-let [response (get responses (:request/id event))]
-              (if-let [record (project-record (:fields projection) response)]
-                (assoc event :response/record record)
-                event)
-              event))
-          @events)))
+(defn- recorded-witness-events [{:keys [events dropped projection]}]
+  (let [responses (some-> projection :responses deref)
+        records (mapv (fn [event]
+                        (if-let [response (get responses (:request/id event))]
+                          (if-let [record (project-record (:fields projection) response)]
+                            (assoc event :response/record record)
+                            event)
+                          event))
+                      @events)]
+    (with-meta records {:witness/dropped @dropped})))
 
 (defn- request-observer
   "A Playwright Request consumer recording a request that got no response yet.
@@ -474,11 +478,11 @@
    difference between `the page sent nothing` and `the page sent a request the
    server never answered` is the whole point of a bounded window. When a
    response does arrive it upgrades this very event, never adds a second one."
-  [events limit seq! ids]
+  [events dropped limit seq! ids]
   (reify Consumer
     (accept [_ req]
       (let [^Request req req]
-        (witness-record! events limit seq! ids req nil (now-ms))))))
+        (witness-record! events dropped limit seq! ids req nil (now-ms))))))
 
 (defn- arm-on-page!
   "Attach the two listeners to `page`, bounded by `limit` observations.
@@ -493,15 +497,16 @@
    needs."
   [^Page page limit spec]
   (let [events (atom [])
+        dropped (atom 0)
         seq!   (AtomicLong. 0)
         ids    (IdentityHashMap.)
         projection (when-let [fields (:response-record spec)]
                      {:fields fields :match (net/normalize-arm spec) :responses (atom {})})
-        on-req (request-observer events limit seq! ids)
-        on-res (response-observer events limit seq! ids projection)]
+        on-req (request-observer events dropped limit seq! ids)
+        on-res (response-observer events dropped limit seq! ids projection)]
     (.onRequest page on-req)
     (.onResponse page on-res)
-    {:events events :limit limit :seq seq! :ids ids :armed-at (now-ms)
+    {:events events :dropped dropped :limit limit :seq seq! :ids ids :armed-at (now-ms)
      :projection projection
      :on-request on-req :on-response on-res}))
 

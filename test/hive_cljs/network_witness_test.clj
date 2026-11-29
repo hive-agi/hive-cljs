@@ -148,7 +148,7 @@
                       (ev "POST" (str origin "/api/none") 200 1300)])]
     (is (= 2 (get-in w [:witness/capture :visited])))
     (is (= 1 (get-in w [:witness/capture :dropped])))
-    (is (= :absent (:witness/observed w)) "the match past the limit was dropped, and said so")))
+    (is (= :unavailable (:witness/observed w)) "an omitted match makes capture inconclusive")))
 
 (deftest a-stale-correct-http-does-not-green-a-missing-click
   (testing "the check the card names: the request happened, but BEFORE the action"
