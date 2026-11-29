@@ -16,9 +16,11 @@
             [hive-dsl.result :as r])
   (:import [com.microsoft.playwright Playwright Browser BrowserType$LaunchOptions
             BrowserContext Page Page$ScreenshotOptions Locator Frame ElementHandle
-            ConsoleMessage]
+            ConsoleMessage Request Response]
            [java.util.function Consumer]
            [java.nio.file Paths]
+           [java.util IdentityHashMap]
+           [java.util.concurrent.atomic AtomicLong]
 [com.microsoft.playwright Browser$NewContextOptions]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
@@ -369,6 +371,80 @@
                     (swap! errors conj {:error/source :pageerror
                                         :error/text   (str e)})))))
 
+;; =============================================================================
+;; Browser witness — the page's OWN traffic
+;; =============================================================================
+
+(defn- now-ms ^long [] (System/currentTimeMillis))
+
+(defn- witness-record!
+  "Append one observation to `events` unless the buffer is already full.
+
+   Only the four facts `hive-cljs.network` compares are kept — method, url,
+   status and time — plus Playwright's monotonic request identity as the
+   correlation id. NO headers and NO bodies are read here, so a recorder can
+   never hold a credential, and nothing downstream can print one."
+  [events limit seq! ^Request req status at]
+  (swap! events
+         (fn [evs]
+           (if (>= (count evs) limit)
+             evs
+             (conj evs {:request/id     (.getAndIncrement ^AtomicLong seq!)
+                        :request/method (.method req)
+                        :request/url    (.url req)
+                        :response/status status
+                        :at             at}))))
+  nil)
+
+(defn- response-observer
+  "A Playwright Response consumer recording the request it answers."
+  [events ^long limit seq!]
+  (reify Consumer
+    (accept [_ resp]
+      (let [^Response resp resp]
+        (witness-record! events limit seq! (.request resp) (.status resp) (now-ms))))))
+
+(defn- request-observer
+  "A Playwright Request consumer recording a request that got no response yet.
+
+   Recorded with a `nil` status so a request that was sent and then failed (a
+   refused connection, an aborted fetch) still appears in the capture — the
+   difference between `the page sent nothing` and `the page sent a request the
+   server never answered` is the whole point of a bounded window."
+  [events ^long limit seq!]
+  (reify Consumer
+    (accept [_ req]
+      (let [^Request req req]
+        (witness-record! events limit seq! req nil (now-ms))))))
+
+(defn- arm-on-page!
+  "Attach the two listeners to `page`, bounded by `limit` observations.
+
+   Returns the arm state the session keeps. `off-request`/`off-response` in
+   `disarm!` is what makes cleanup bounded: closing the session closes the
+   page, but an explicit detach is what a long-lived headed session needs."
+  [^Page page ^long limit]
+  (let [events (atom [])
+        seq!   (AtomicLong. 0)
+        on-req (request-observer events limit seq!)
+        on-res (response-observer events limit seq!)]
+    (.onRequest page on-req)
+    (.onResponse page on-res)
+    {:events events :limit limit :seq seq! :armed-at (now-ms)
+     :on-request on-req :on-response on-res}))
+
+(defn- disarm-from-page!
+  "Detach this arm's listeners. Bounded cleanup: both handlers are removed and
+   the buffer released, so a long headed session accumulates nothing.
+
+   `Page/offRequest` and `Page/offResponse` take the very Consumer registered —
+   there is no zero-arg detach — which is why the arm keeps them."
+  [^Page page arm]
+  (try (.offRequest page ^Consumer (:on-request arm)) (catch Throwable _ nil))
+  (try (.offResponse page ^Consumer (:on-response arm)) (catch Throwable _ nil))
+  (some-> (:events arm) (reset! []))
+  nil)
+
 (defmethod perform-op :screenshot
   [session {[label] :op/args}]
   (let [dir  (:artifacts-dir session)
@@ -501,6 +577,41 @@
       (r/ok :installed)
       (catch Throwable e
         (r/err :browser/bootstrap-failed {:cause (.getMessage e)})))))
+
+(def ^:private arms (atom {}))
+
+(defn- arm-key [session token] [(System/identityHashCode session) token])
+
+(extend-type PlaywrightDriver
+  ports/IBrowserNetwork
+  (arm-witness! [_ session spec]
+    (try
+      (let [page (page-of session)
+            limit (long (or (:limit spec) 256))
+            token (random-uuid)
+            arm (arm-on-page! page limit)]
+        (swap! arms assoc (arm-key session token) arm)
+        (r/ok token))
+      (catch Throwable e
+        (r/err :browser/witness-arm-failed {:cause (.getMessage e)}))))
+
+  (witness-events [_ session token]
+    (try
+      (if-let [arm (get @arms (arm-key session token))]
+        (r/ok (vec @(:events arm)))
+        (r/err :browser/witness-unknown-arm {:token token}))
+      (catch Throwable e
+        (r/err :browser/witness-read-failed {:cause (.getMessage e)}))))
+
+  (disarm-witness! [_ session token]
+    (try
+      (let [k (arm-key session token)]
+        (when-let [arm (get @arms k)]
+          (disarm-from-page! (page-of session) arm)
+          (swap! arms dissoc k))
+        (r/ok nil))
+      (catch Throwable e
+        (r/err :browser/witness-disarm-failed {:cause (.getMessage e)})))))
 
 (defn driver
   "Construct the Playwright-backed IBrowserDriver."

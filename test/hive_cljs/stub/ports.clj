@@ -140,6 +140,56 @@
   (swap! (:state-ref stub) assoc :page-value-fn f)
   stub)
 
+(defrecord StubWitnessDriver [state-ref outcome-fn scripts]
+  ports/IBrowserDriver
+  (open-session! [_ opts]
+    (swap! state-ref update :sessions inc)
+    (r/ok {:stub-session (:sessions @state-ref) :opts opts}))
+
+  (perform! [_ session op]
+    (swap! state-ref update :ops conj op)
+    (r/ok (outcome-fn session op)))
+
+  (close-session! [_ _]
+    (swap! state-ref update :closed inc)
+    (r/ok nil)))
+
+;; `extend-type`, NOT an inline protocol list on the record.
+;;
+;; A `defrecord` that declares a protocol whose methods were read out of a
+;; `.cljc` source fails to compile in a fresh image -- "Can't define method not
+;; in interfaces" -- because `deftype*` resolves the interface at compile time
+;; against a class that is not there yet. `extend-type` resolves it at run time
+;; and is the form that works for a protocol added after its first implementors.
+(extend-type StubWitnessDriver
+  ports/IBrowserNetwork
+  (arm-witness! [_ _spec]
+    (let [token (keyword "arm" (swap! state-ref update :arms inc))]
+      (swap! state-ref update :armed conj token)
+      (r/ok token)))
+
+  (witness-events [_ _session token]
+    (swap! state-ref update :reads conj token)
+    ;; `scripts` is a map token -> events, or a plain seq answered for any arm.
+    (r/ok (vec (if (map? scripts) (get scripts token []) scripts))))
+
+  (disarm-witness! [_ _session token]
+    (swap! state-ref update :disarmed conj token)
+    (r/ok nil)))
+
+(defn with-witness
+  "Make `stub` record the page's own traffic, answering `events` (a seq, or a
+   token -> seq map) for every arm.
+
+   A SCRIPTED recorder, never a browser: the verdict is the pure judge's, so a
+   test asserts on the same code a real session runs."
+  [stub events]
+  (->StubWitnessDriver (:state-ref stub) (:outcome-fn stub) events))
+
+(defn arms-taken [stub] (:armed @(:state-ref stub)))
+(defn arms-read [stub] (:reads @(:state-ref stub)))
+(defn arms-disarmed [stub] (:disarmed @(:state-ref stub)))
+
 ;; =============================================================================
 ;; ICljsEval
 ;; =============================================================================
