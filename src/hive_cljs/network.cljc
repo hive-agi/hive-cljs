@@ -175,9 +175,23 @@
         (and (some? status) (contains? want status)))))
 
 (defn- describe-request
-  [{:event/keys [method origin path status at]}]
-  {:request/method method :request/origin origin :request/path path
-   :request/status status :request/at at})
+  "The matching request as a report carries it.
+
+   `:request/correlation` is the recorder's own GENERATED request id — for the
+   Playwright adapter a monotonically increasing `AtomicLong`, so a bounded
+   internal sequence number and never an authored value, nor anything read off
+   the request itself. Preserving it therefore cannot leak a credential, and it
+   is what joins a report line back to the adapter's own record.
+
+   It is kept SEPARATE from `:request/at`: the correlation id answers WHICH
+   request, the timestamp answers WHEN it was observed. Folding one into the
+   other would answer `when` with `which`, so a caller wanting a clock reading
+   would silently get a sequence number. Absent when the adapter supplied none,
+   so the shape stays stable for a recorder that keeps no ids."
+  [{:event/keys [method origin path status at correlation]}]
+  (cond-> {:request/method method :request/origin origin :request/path path
+           :request/status status :request/at at}
+    (some? correlation) (assoc :request/correlation correlation)))
 
 (defn- capture-detail
   "One line about what the recorder actually saw. Takes COUNTS keyed the same

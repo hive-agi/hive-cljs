@@ -108,7 +108,10 @@
 
 (defn- driver-state []
   (atom {:sessions 0 :ops [] :closed 0 :marks [] :bootstraps []
-         :page-evals [] :page-value-fn (constantly true)}))
+         :page-evals [] :page-value-fn (constantly true)
+         ;; IBrowserNetwork bookkeeping. Present from the start because
+         ;; `arm-witness!` increments :arms on the very first arm.
+         :arms 0 :armed [] :reads [] :disarmed []}))
 
 (defn driver
   ([] (driver always-pass))
@@ -163,18 +166,30 @@
 ;; and is the form that works for a protocol added after its first implementors.
 (extend-type StubWitnessDriver
   ports/IBrowserNetwork
-  (arm-witness! [_ _spec]
-    (let [token (keyword "arm" (swap! state-ref update :arms inc))]
+  (arm-witness! [this session spec]
+    (let [state-ref (:state-ref this)
+          ;; `keyword` takes a NAME STRING; a bare long throws.
+          n     (swap! state-ref update :arms inc)
+          token (keyword "arm" (str n))]
       (swap! state-ref update :armed conj token)
+      (swap! state-ref assoc-in [:arm-at token] (System/currentTimeMillis))
       (r/ok token)))
 
-  (witness-events [_ _session token]
-    (swap! state-ref update :reads conj token)
-    ;; `scripts` is a map token -> events, or a plain seq answered for any arm.
-    (r/ok (vec (if (map? scripts) (get scripts token []) scripts))))
+  (witness-events [this session token]
+    (let [state-ref (:state-ref this)
+          scripts   (:scripts this)
+          base      (get-in @state-ref [:arm-at token] (System/currentTimeMillis))
+          evs       (if (map? scripts) (get scripts token []) scripts)]
+      (swap! state-ref update :reads conj token)
+      ;; A scripted recorder reports its events as having arrived WHILE ARMED,
+      ;; so each borrows the arm's own clock reading rather than the author's
+      ;; logical ordinal. Without this a fixture's small `:at` falls outside
+      ;; every window the boundary opens from the wall clock, and a recorder
+      ;; that did see the traffic would be judged as having seen none.
+      (r/ok (vec (map-indexed (fn [i e] (assoc e :at (+ base i))) evs)))))
 
-  (disarm-witness! [_ _session token]
-    (swap! state-ref update :disarmed conj token)
+  (disarm-witness! [this session token]
+    (swap! (:state-ref this) update :disarmed conj token)
     (r/ok nil)))
 
 (defn with-witness

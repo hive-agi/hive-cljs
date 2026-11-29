@@ -236,9 +236,9 @@
       (stub/with-witness events)))
 
 (def ^:private raw
-  {:hive.cljs\/shadow {:port 9630}
-   :hive.cljs\/builds {:app {:http-port 8280}}
-   :hive.cljs\/e2e
+  {:hive.cljs/shadow {:port 9630}
+   :hive.cljs/builds {:app {:http-port 8280}}
+   :hive.cljs/e2e
    {:http-allow ["localhost:8280"]
     :scenarios
     [{:id :usage :build :app
@@ -316,7 +316,7 @@
                                      :status 201}]
                    [:expect-text (:selector effect-display) (:text effect-display)]])
           generated {:id :funeraria-record-usage :build :app :steps steps}
-          m (:ok (manifest/parse (assoc-in raw [:hive.cljs\/e2e :scenarios] [generated])
+          m (:ok (manifest/parse (assoc-in raw [:hive.cljs/e2e :scenarios] [generated])
                                  "/tmp/hive-cljs-witness"))
           planned (:ok (plan/plan-for-id m :funeraria-record-usage))]
       (is (m/validate s/RunPlan planned) "the generated scenario is a valid plan")
@@ -346,6 +346,10 @@
     (is (= :browser (:evidence/source e)))
     (is (= :ok (:evidence/observed e)))
     (is (= :flowers/usage-post (:evidence/check-id e)))
-    (is (= 42 (get-in e [:evidence/detail :request :request/at]))
-        "the correlation id reaches the report")
-    (is (= 1100 (:evidence/at e)))))
+    (testing "the correlation id reaches the report, as the correlation id"
+      (is (= 42 (get-in e [:evidence/detail :request :request/correlation])))
+      (is (not (contains? (get-in e [:evidence/detail :request]) :request/id))
+          "the adapter's own key is renamed on the way out, not copied"))
+    (testing "and the observation time is the timestamp, not the id"
+      (is (= 1100 (get-in e [:evidence/detail :request :request/at])))
+      (is (= 1100 (:evidence/at e))))))
