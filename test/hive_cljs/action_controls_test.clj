@@ -121,6 +121,27 @@
                  (mapv :dispatch (get-in (registry/dispatch params) [:ok :controls])))
               handler))))))
 
+(deftest shared-literal-route-source-is-supported
+  (with-sources
+    (fn [params]
+      (let [root (:directory params)
+            shared (io/file root "routes.cljc")
+            source (slurp (io/file root "routes.cljs"))
+            with-shared (update params :action_paths
+                                #(mapv (fn [file] (if (= "routes.cljs" file) "routes.cljc" file)) %))]
+        (try
+          (spit shared source)
+          (let [answer (registry/dispatch with-shared)
+                projection (:ok answer)]
+            (is (r/ok? answer) (pr-str answer))
+            (is (= #{[:page :flowers] [:page :detail]} (set (map :id (:roots projection)))))
+            (is (some #(and (= "routes.cljc" (:file %)) (= 64 (count (:sha256 %))))
+                      (:sources projection))))
+          (spit shared (str source "\n#?(:clj (def jvm-only 1) :cljs (def browser-only 2))\n"))
+          (is (= :cljs/action-source-unreadable (:error (registry/dispatch with-shared))))
+          (finally
+            (io/delete-file shared true)))))))
+
 (deftest selected-roots-must-be-mounted
   (with-sources
     (fn [params]

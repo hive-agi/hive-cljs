@@ -124,7 +124,7 @@
              (into [] (keep (fn [[id event]] (when-not id (:src event)))) found)}))))
 
 (defn events-in-files
-  "Read selected project-relative .cljs files as data and report re-frame edges."
+  "Read selected project-relative sources as data and report re-frame edges."
   [root paths]
   (r/bind (source/read-project root paths) event-graph))
 
