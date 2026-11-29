@@ -71,16 +71,19 @@
   (let [relative-path (.toPath (io/file relative))
         path (.normalize (.resolve root-path relative-path))]
     (when (or (.isAbsolute relative-path) (not (.startsWith path root-path)))
-      (throw (ex-info "Expected a project-relative .cljs source file" {})))
-    (let [file (.toRealPath path (make-array LinkOption 0))]
+      (throw (ex-info "Expected a project-relative .cljs or .cljc source file" {})))
+    (let [file (.toRealPath path (make-array LinkOption 0))
+          filename (str (.getFileName file))]
       (when (or (not (.startsWith file root-path))
-                (not (str/ends-with? (str file) ".cljs"))
+                (not (or (str/ends-with? filename ".cljs")
+                         (str/ends-with? filename ".cljc")))
                 (not (.isFile (.toFile file))))
-        (throw (ex-info "Expected a project-relative .cljs source file" {})))
+        (throw (ex-info "Expected a project-relative .cljs or .cljc source file" {})))
       file)))
 
 (defn read-project
-  "Read each selected .cljs source once, retaining its forms and byte digest."
+  "Read selected .cljs files and literal .cljc source as data.
+   ClojureScript reader conditionals are outside this literal projection."
   [root paths]
   (if-not (and (sequential? paths) (seq paths)
                (every? #(and (string? %) (not (str/blank? %))) paths))
