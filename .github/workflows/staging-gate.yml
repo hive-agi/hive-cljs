@@ -42,6 +42,13 @@ jobs:
           distribution: temurin
           java-version: '25'
 
+      # The adapter module is an independent CLJS project; use the same Node
+      # major used by local development and the checked-in npm lockfile.
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
       # Caches the resolved dependency tree across runs, keyed on the files
       # that declare it.
       - name: Cache Maven and gitlibs
@@ -136,3 +143,14 @@ jobs:
                 echo "no runnable :test alias or bb test task; declared classpath resolved"
               fi ;;
           esac
+
+      # This nested test project is outside the root aliases. Use plain clojure
+      # (not the developer-only hive-clj wrapper from package.json) on hosted CI.
+      - name: Test re-frame contract adapter
+        working-directory: re-frame-contract
+        run: |
+          set -euo pipefail
+          npm ci
+          clojure -P
+          clojure -M:test
+          node target/test.js

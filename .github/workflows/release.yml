@@ -22,6 +22,9 @@ on:
       # trips over it.
       - 'test/**'
       - 'tests.edn'
+      # The independent re-frame adapter test project must be a release gate
+      # and nested-only changes must trigger the patch publication.
+      - 're-frame-contract/**'
       # Include the workflow itself so a change to the release pipeline is
       # exercised by the very push that makes it.
       - '.github/workflows/**'
@@ -46,6 +49,14 @@ jobs:
         with:
           distribution: temurin
           java-version: '25'
+
+      # The adapter is an independent CLJS project with its own npm lockfile.
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: re-frame-contract/package-lock.json
 
       # Caches the resolved dependency tree across runs, keyed on the files
       # that declare it.
@@ -87,6 +98,17 @@ jobs:
           else
             echo "no test/ directory — nothing to gate on"
           fi
+
+      # The independent CLJS module gates the patch bump/deploy just like the
+      # root suite, and uses plain clojure available on hosted runners.
+      - name: Test re-frame contract adapter
+        working-directory: re-frame-contract
+        run: |
+          set -euo pipefail
+          npm ci
+          clojure -P
+          clojure -M:test
+          node target/test.js
 
       # The release number comes from the tags, not from a commit back to main.
       # VERSION in the tree is a FLOOR (raise it in a staging PR to open a new
