@@ -132,6 +132,48 @@
           (finally
             (io/delete-file file true)))))))
 
+(deftest an-unpinned-http-effect-keeps-what-is-known
+  (with-source "(ns demo.events (:require [re-frame.core :as rf]))
+(rf/reg-event-fx ::resolved
+  (fn [_ _] {:http-xhrio {:method :post :uri \"/api/items\"}}))
+(rf/reg-event-fx ::unknown-method
+  (fn [_ [_ id]] {:http-xhrio {:method (pick-method) :uri (str \"/api/items/\" id)}}))
+(rf/reg-event-fx ::unknown-path
+  (fn [_ _] {:http-xhrio {:method :delete :uri (build-uri)}}))
+(rf/reg-event-fx ::opaque
+  (fn [_ _] {:http-xhrio (build-request)}))
+(rf/reg-event-fx ::upper-case-method
+  (fn [_ _] {:http-xhrio {:method :PUT :uri \"/api/items\"}}))
+(rf/reg-event-fx ::twice
+  (fn [_ _] {:fx [[:http-xhrio {:method (pick-method) :uri \"/api/a\"}]
+                  [:http-xhrio {:method (pick-method) :uri \"/api/a\"}]
+                  [:http-xhrio {:method :get :uri \"/api/b\"}]]}))
+(rf/reg-event-fx ::not-http
+  (fn [_ _] (compute-effects)))"
+    (fn [root _]
+      (let [answer (event-command root ["events.cljs"])
+            events (:events (:ok answer))
+            unpinned #(get-in events [(keyword "demo.events" %) :unresolved-http])]
+        (is (r/ok? answer) (pr-str answer))
+        (testing "a pinned effect has no unresolved entry, and no key for one"
+          (is (= [{:method :post :path "/api/items"}] (get-in events [:demo.events/resolved :http])))
+          (is (not (contains? (:demo.events/resolved events) :unresolved-http))))
+        (testing "the known part is kept and the unknown part is named, never guessed"
+          (is (= [{:reason :method :path ["/api/items/" :param]}] (unpinned "unknown-method")))
+          (is (= [{:reason :path :method :delete}] (unpinned "unknown-path")))
+          (is (= [{:reason :method-and-path}] (unpinned "opaque")))
+          (is (= [{:reason :method :path "/api/items"}] (unpinned "upper-case-method"))))
+        (testing "the legacy :unresolved marker is still emitted beside it"
+          (doseq [event ["unknown-method" "unknown-path" "opaque" "upper-case-method"]]
+            (is (= [:http-xhrio] (get-in events [(keyword "demo.events" event) :unresolved])))
+            (is (empty? (get-in events [(keyword "demo.events" event) :http])))))
+        (testing "equal entries are reported once, beside the pinned call of the same event"
+          (is (= [{:reason :method :path "/api/a"}] (unpinned "twice")))
+          (is (= [{:method :get :path "/api/b"}] (get-in events [:demo.events/twice :http]))))
+        (testing "an opaque handler is not claimed to be an http call"
+          (is (= [:handler] (get-in events [:demo.events/not-http :unresolved])))
+          (is (not (contains? (:demo.events/not-http events) :unresolved-http))))))))
+
 (deftest source-refusal-preserves-the-evidence-boundary
   (testing "source is parsed with read time evaluation disabled"
     (with-source "(ns demo.unreadable) #=(+ 1 2)"
