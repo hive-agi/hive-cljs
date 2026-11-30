@@ -178,6 +178,15 @@
     (let [id (first dispatch)]
       (when (keyword? id) id))))
 
+(defn- unresolved-http
+  "What an :http-xhrio effect still tells when its method or path could not be
+   pinned: only the known part, and :reason naming the unknown one. The method
+   or path is never guessed."
+  [method path]
+  (cond-> {:reason (cond method :path, path :method, :else :method-and-path)}
+    method (assoc :method method)
+    path (assoc :path path)))
+
 (defn- collect-effect [event [effect payload]]
   (case effect
     :dispatch
@@ -191,11 +200,13 @@
       (update event :unresolved conj effect))
 
     :http-xhrio
-    (let [method (:method payload)
+    (let [method (http-methods (:method payload))
           path (http-path (:uri payload))
-          event (if (and (http-methods method) path)
+          event (if (and method path)
                   (update event :http conj {:method method :path path})
-                  (update event :unresolved conj effect))]
+                  (-> event
+                      (update :unresolved conj effect)
+                      (update :unresolved-http (fnil conj []) (unresolved-http method path))))]
       (reduce (fn [result callback]
                 (if-let [dispatch (get payload callback)]
                   (collect-effect result [:dispatch dispatch])
@@ -219,7 +230,8 @@
                         initial)]]
        [(when (keyword? id) id)
         (reduce (fn [m k] (update m k #(vec (distinct %))))
-                event [:dispatch :http :unresolved])])))
+                event (cond-> [:dispatch :http :unresolved]
+                        (contains? event :unresolved-http) (conj :unresolved-http)))])))
 
 (defn- event-graph [snapshots]
   (let [definitions (source-definitions snapshots)
