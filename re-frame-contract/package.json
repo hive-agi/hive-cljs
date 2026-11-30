@@ -1,0 +1,1 @@
+{"private":true,"name":"@hive-agi/re-frame-contract-adapter-tests","version":"0.1.0","scripts":{"test":"hive-clj -J-Xmx1536m -M:test && node target/test.js"},"devDependencies":{"react":"18.3.1","react-dom":"18.3.1"}}

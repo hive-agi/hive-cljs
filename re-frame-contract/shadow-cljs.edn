@@ -1,0 +1,5 @@
+{:deps true
+ :builds {:test {:target :node-test
+                 :output-to "target/test.js"
+                 :ns-regexp "-test$"
+                 :runner-ns hive-cljs.re-frame-contract-runner}}}
