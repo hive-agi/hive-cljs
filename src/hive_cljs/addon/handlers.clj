@@ -2,6 +2,7 @@
   "Subcommand bodies for the `cljs` tool. Each takes the parsed params map and
    returns a Result."
   (:require [clojure.string :as str]
+            [hive-cljs.actions :as actions]
             [hive-cljs.boundary :as boundary]
             [hive-cljs.manifest :as manifest]
             [hive-cljs.ports :as ports]
@@ -61,6 +62,14 @@
 (defn doctor
   [params]
   (system/doctor (root-of params)))
+
+(defn action-graph
+  [params]
+  (actions/graph-in-files (root-of params) (:action_paths params) params))
+
+(defn actions-events
+  [params]
+  (actions/events-in-files (root-of params) (:action_paths params)))
 
 (defn staleness
   [params]

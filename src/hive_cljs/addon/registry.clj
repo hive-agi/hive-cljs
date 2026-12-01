@@ -28,6 +28,12 @@
    "eval"         {:fn h/eval-cljs
                    :doc "Evaluate ClojureScript in a build's running runtime"
                    :params [:build :code]}
+   "actions"      {:fn h/action-graph
+                   :doc "Extract the mounted Bidi/re-frame frontend action graph from selected sources"
+                   :params [:action_paths :action_routes :action_pages :action_route_ids]}
+   "actions events" {:fn h/actions-events
+                      :doc "Extract re-frame event edges from project-relative .cljs or literal .cljc files"
+                      :params [:action_paths]}
    "coverage"     {:fn h/coverage
                    :doc "Coverage over the project's own ClojureScript, worst namespace first"
                    :params [:filter]}
@@ -155,6 +161,12 @@
                   :description "Project root holding hive-cljs.edn (defaults to cwd)"}
      "build"     {:type "string" :description "shadow-cljs build id, e.g. 'app'"}
      "code"      {:type "string" :description "ClojureScript source for 'eval'"}
+     "action_paths" {:type "array" :items {:type "string"}
+                     :description "Project-relative .cljs or literal .cljc paths for action extraction"}
+     "action_routes" {:type "string" :description "Qualified var naming the literal Bidi route table"}
+     "action_pages" {:type "string" :description "Qualified var naming the literal page-to-component map"}
+     "action_route_ids" {:type "array" :items {:type "string"}
+                         :description "Extract only these mounted page IDs (default all)"}
      "scenario"  {:type "string" :description "Scenario id for 'e2e run'"}
      "tags"      {:type "string" :description "Comma-separated tags for 'e2e run'"}
      "depth"     {:type "string" :description "Search depth for 'e2e run-all' (default 3)"}
