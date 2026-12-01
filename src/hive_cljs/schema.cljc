@@ -196,6 +196,83 @@
    scheme's default."
   [:re #"^[A-Za-z0-9.\-]+:[0-9]{1,5}$"])
 
+(def WitnessOrigin
+  "An absolute http(s) ORIGIN a browser request is expected to address, e.g.
+   `http://localhost:8280`. A scheme and authority and nothing else: a path
+   belongs in `:path`, and a query string is never part of an identity."
+  [:re #"^[hH][tT][tT][pP][sS]?://[^/?#]+$"])
+
+(def WitnessPath
+  "The path of a browser request, without a query string or fragment.
+   `/` is the document root; a trailing slash is normalised away."
+  [:re #"^(/[^?#]*)?$"])
+
+(def WitnessCheckId
+  "The stable identifier a witness is filed under — the same vocabulary the
+   plan and the diagnosis use, so a verdict joins back to its expectation."
+  :keyword)
+
+(def ResponseRecordProjection
+  "Names the JSON fields used for a UUID and its version timestamp."
+  [:map {:closed true}
+   [:id-field [:string {:min 1 :max 80}]]
+   [:version-field [:string {:min 1 :max 80}]]])
+
+(def ResponseRecord
+  "The portable projection of a resource identity from a browser response."
+  [:map {:closed true}
+   [:record/id [:re #"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"]]
+   [:record/version [:re #"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,9})?Z$"]]])
+
+(def WitnessArm
+  "OPT-IN browser witness: watch the page's own traffic from this step onward.
+
+   `:check-id` names the check it will answer; `:method`, `:origin` and `:path`
+   say which request. `:window-ms` bounds how long the recorder stays armed and
+   `:limit` how many observations it keeps, so a long run cannot accumulate
+   traffic indefinitely. `:want :absent` declares that the action must send
+   NOTHING — a client-side refusal is a claim like any other. On the exact
+   declared route, :response-record can observe a UUID and UTC timestamp from
+   the named JSON fields of a successful response."
+  [:map {:closed true}
+   [:check-id WitnessCheckId]
+   [:response-record {:optional true} ResponseRecordProjection]
+   [:method {:optional true} HttpMethod]
+   [:origin WitnessOrigin]
+   [:path {:optional true} WitnessPath]
+   [:want {:optional true} [:enum :present :absent]]
+   [:window-ms {:optional true} [:int {:min 1 :max 600000}]]
+   [:limit {:optional true} [:int {:min 1 :max 512}]]])
+
+(def RequestExpect
+  "Assert on the traffic recorded since the matching `:arm-witness`.
+
+   The request matcher uses the same keys as `WitnessArm`. Projection is
+   configured while arming. `:status` is the int or set of ints the response may carry, or
+   absent to accept any response (or none: `the page sent it` and `the server
+   liked it` are different claims, and a scenario says which it makes). Every
+   key here is AUTHORED; nothing is derived from what was observed."
+  [:and
+   [:map {:closed true}
+    [:check-id WitnessCheckId]
+    [:method {:optional true} HttpMethod]
+    [:origin WitnessOrigin]
+    [:path {:optional true} WitnessPath]
+    [:want {:optional true} [:enum :present :absent]]
+    [:window-ms {:optional true} [:int {:min 1 :max 600000}]]
+    [:limit {:optional true} [:int {:min 1 :max 512}]]
+    [:status {:optional true}
+     [:or [:int {:min 100 :max 599}] [:set [:int {:min 100 :max 599}]]]]]
+   [:fn {:error/message ":want :absent declares the page sends nothing, so :status cannot be expected"}
+    (fn [m] (not (and (= :absent (:want m)) (contains? m :status))))]])
+
+(def WitnessObserved
+  "What a witness amounts to. `:absent` is a POSITIVE observation — the
+   recorder watched and the page sent nothing that matched. `:unavailable` is
+   the INSTRUMENT being missing: nothing was watched, so it says nothing about
+   the application and must never read as absence."
+  [:enum :ok :fail :absent :unavailable])
+
 (def Selector
   "What a selector-taking step accepts: a CSS/Playwright string (passed
    through), or selector DATA — a `:tag#id.class` keyword, an attribute map,
@@ -211,7 +288,7 @@
    application runtime (`ICljsEval`), or the HARNESS itself over HTTP
    (`IHttpChannel`) — an out-of-band actor the scenario plays without leaving
    the page."
-  [:enum :browser :runtime :http])
+  [:enum :browser :runtime :http :witness])
 
 (def Op
   "Compiled step: the port-neutral instruction an adapter interprets.
@@ -479,7 +556,35 @@
    [:step/kind :keyword]
    [:step/state StepState]
    [:step/detail {:optional true} :string]
-   [:step/elapsed-ms {:optional true} Millis]])
+   [:step/elapsed-ms {:optional true} Millis]
+   [:step/witness {:optional true}
+    [:map {:closed true}
+     [:witness/check-id {:optional true} [:maybe WitnessCheckId]]
+     [:witness/source {:optional true} [:enum :browser]]
+     [:witness/observed {:optional true} WitnessObserved]
+     [:witness/request {:optional true}
+      [:map {:closed true}
+       [:request/method {:optional true} HttpMethod]
+       [:request/origin {:optional true} WitnessOrigin]
+       [:request/path {:optional true} WitnessPath]
+       [:request/status {:optional true} [:maybe [:int {:min 100 :max 599}]]]
+       [:request/at {:optional true} Millis]
+       [:request/correlation {:optional true} [:int {:min 0}]]
+       [:response/record {:optional true} ResponseRecord]]]
+     [:witness/capture {:optional true}
+      [:map {:closed true}
+       [:window-ms {:optional true} [:int {:min 1 :max 600000}]]
+       [:visited {:optional true} [:int {:min 0}]]
+       [:matching {:optional true} [:int {:min 0}]]
+       [:unrelated {:optional true} [:int {:min 0}]]
+       [:dropped {:optional true} [:int {:min 0}]]]]
+     [:witness/expect {:optional true}
+      [:map {:closed true}
+       [:method {:optional true} [:maybe HttpMethod]]
+       [:origin {:optional true} WitnessOrigin]
+       [:path {:optional true} [:maybe WitnessPath]]
+       [:status {:optional true} [:maybe [:set [:int {:min 100 :max 599}]]]]]]
+     [:witness/detail {:optional true} :string]]]])
 
 (def RunState
   [:enum :pass :fail :error :incomplete])

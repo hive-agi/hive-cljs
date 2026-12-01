@@ -7,18 +7,24 @@
 
    `perform-op` is a multimethod keyed on :op/kind — a new browser step kind is
    a new defmethod."
-  (:require [clojure.java.io :as io]
+  (:require [clojure.data.json :as json]
+            [clojure.java.io :as io]
             [clojure.string :as str]
             [hive-cljs.dialect.probe :as probe]
             [hive-cljs.locator :as locator]
+            [hive-cljs.network :as net]
             [hive-cljs.ports :as ports]
             [hive-cljs.selector :as selector]
             [hive-dsl.result :as r])
   (:import [com.microsoft.playwright Playwright Browser BrowserType$LaunchOptions
             BrowserContext Page Page$ScreenshotOptions Locator Frame ElementHandle
-            ConsoleMessage]
+            ConsoleMessage Request Response]
            [java.util.function Consumer]
+           [java.nio.charset StandardCharsets]
            [java.nio.file Paths]
+           [java.time Instant]
+           [java.util IdentityHashMap UUID]
+           [java.util.concurrent.atomic AtomicLong]
 [com.microsoft.playwright Browser$NewContextOptions]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
@@ -369,6 +375,153 @@
                     (swap! errors conj {:error/source :pageerror
                                         :error/text   (str e)})))))
 
+;; =============================================================================
+;; Browser witness — the page's OWN traffic
+;; =============================================================================
+
+(defn- now-ms ^long [] (System/currentTimeMillis))
+
+(defn- witness-record!
+  "Append one observation to `events`, keyed by Playwright's own request identity.
+
+   ONE request reaches this recorder TWICE \u2014 when the page sends it, and when
+   the response arrives \u2014 and the two are ONE observation. Recording them
+   separately counted a single request twice in `:visited`, and, because each
+   took its own correlation id, could report `no response` for a request the
+   server had already answered with a status the declaration wanted: the send
+   event (nil status) sorted first and won. `ids` maps the Request to the id its
+   first event took, so the response UPGRADES that event in place.
+
+   `:at` stays the moment the PAGE SENT the request, not the moment it was
+   answered: that is when the observation happened, and it is what the capture
+   window is measured against.
+
+   Only the four facts `hive-cljs.network` compares are kept \u2014 method, url,
+   status and time \u2014 plus that id as the correlation id. NO headers and NO
+   bodies are read here, so a recorder can never hold a credential, and nothing
+   downstream can print one."
+  [events dropped limit seq! ids ^Request req status at]
+  (locking ids
+    (if-some [id (.get ^IdentityHashMap ids req)]
+      (when (some? status)
+        (swap! events
+               (fn [evs]
+                 (mapv (fn [e] (if (= id (:request/id e))
+                                 (assoc e :response/status status)
+                                 e))
+                       evs))))
+      (when (nil? status)
+        (if (< (count @events) limit)
+          (let [id (.getAndIncrement ^AtomicLong seq!)]
+            (.put ^IdentityHashMap ids req id)
+            (swap! events conj {:request/id id
+                                :request/method (.method req)
+                                :request/url (.url req)
+                                :response/status nil
+                                :at at}))
+          (swap! dropped inc)))))
+  nil)
+
+(def ^:private response-record-byte-limit 16384)
+
+(defn- project-record [{:keys [id-field version-field]} ^Response response]
+  (try
+    (let [media-type (some-> (.headerValue response "content-type")
+                             (str/split #";" 2) first str/trim str/lower-case)
+          size (some-> (.headerValue response "content-length") parse-long)]
+      (when (and (= "application/json" media-type)
+                 (or (nil? size) (<= size response-record-byte-limit)))
+        (let [body (.body response)]
+          (when (<= (alength body) response-record-byte-limit)
+            (let [payload (json/read-str (String. body StandardCharsets/UTF_8))
+                  id (get payload id-field)
+                  version (get payload version-field)]
+              (when (and (string? id) (string? version))
+                (let [uuid (str (UUID/fromString id))]
+                  (when (= uuid (str/lower-case id))
+                    {:record/id uuid :record/version (str (Instant/parse version))}))))))))
+    (catch Exception _ nil)))
+
+(defn- response-observer
+  "Upgrade the event recorded for this request. Opted-in matches defer decoding
+   until witness-events reads the capture outside the Playwright callback."
+  [events dropped limit seq! ids projection]
+  (reify Consumer
+    (accept [_ response]
+      (let [^Response response response
+            req (.request response)
+            status (.status response)]
+        (witness-record! events dropped limit seq! ids req status (now-ms))
+        (when (and projection (<= 200 status 299)
+                   (net/matches? (:match projection)
+                                 (net/normalize-event {:request/method (.method req)
+                                                       :request/url (.url req)})))
+          (when-some [id (.get ^IdentityHashMap ids req)]
+            (swap! (:responses projection) assoc id response)))))))
+
+(defn- recorded-witness-events [{:keys [events dropped projection]}]
+  (let [responses (some-> projection :responses deref)
+        records (mapv (fn [event]
+                        (if-let [response (get responses (:request/id event))]
+                          (if-let [record (project-record (:fields projection) response)]
+                            (assoc event :response/record record)
+                            event)
+                          event))
+                      @events)]
+    (with-meta records {:witness/dropped @dropped})))
+
+(defn- request-observer
+  "A Playwright Request consumer recording a request that got no response yet.
+
+   Recorded with a `nil` status so a request that was sent and then failed (a
+   refused connection, an aborted fetch) still appears in the capture \u2014 the
+   difference between `the page sent nothing` and `the page sent a request the
+   server never answered` is the whole point of a bounded window. When a
+   response does arrive it upgrades this very event, never adds a second one."
+  [events dropped limit seq! ids]
+  (reify Consumer
+    (accept [_ req]
+      (let [^Request req req]
+        (witness-record! events dropped limit seq! ids req nil (now-ms))))))
+
+(defn- arm-on-page!
+  "Attach the two listeners to `page`, bounded by `limit` observations.
+
+   `ids` joins a Playwright Request to the event it already recorded, so the
+   response to that request upgrades the event instead of appending a second
+   observation of one request.
+
+   Returns the arm state the session keeps. Detaching through
+   `disarm-from-page!` is what makes cleanup bounded: closing the session
+   closes the page, but an explicit detach is what a long-lived headed session
+   needs."
+  [^Page page limit spec]
+  (let [events (atom [])
+        dropped (atom 0)
+        seq!   (AtomicLong. 0)
+        ids    (IdentityHashMap.)
+        projection (when-let [fields (:response-record spec)]
+                     {:fields fields :match (net/normalize-arm spec) :responses (atom {})})
+        on-req (request-observer events dropped limit seq! ids)
+        on-res (response-observer events dropped limit seq! ids projection)]
+    (.onRequest page on-req)
+    (.onResponse page on-res)
+    {:events events :dropped dropped :limit limit :seq seq! :ids ids :armed-at (now-ms)
+     :projection projection
+     :on-request on-req :on-response on-res}))
+
+(defn- disarm-from-page!
+  "Detach this arm's listeners. Bounded cleanup: both handlers are removed and
+   the buffer released, so a long headed session accumulates nothing.
+
+   `Page/offRequest` and `Page/offResponse` take the very Consumer registered —
+   there is no zero-arg detach — which is why the arm keeps them."
+  [^Page page arm]
+  (try (.offRequest page ^Consumer (:on-request arm)) (catch Throwable _ nil))
+  (try (.offResponse page ^Consumer (:on-response arm)) (catch Throwable _ nil))
+  (some-> (:events arm) (reset! []))
+  nil)
+
 (defmethod perform-op :screenshot
   [session {[label] :op/args}]
   (let [dir  (:artifacts-dir session)
@@ -501,6 +654,41 @@
       (r/ok :installed)
       (catch Throwable e
         (r/err :browser/bootstrap-failed {:cause (.getMessage e)})))))
+
+(def ^:private arms (atom {}))
+
+(defn- arm-key [session token] [(System/identityHashCode session) token])
+
+(extend-type PlaywrightDriver
+  ports/IBrowserNetwork
+  (arm-witness! [_ session spec]
+    (try
+      (let [page (page-of session)
+            limit (long (or (:limit spec) 256))
+            token (random-uuid)
+            arm (arm-on-page! page limit spec)]
+        (swap! arms assoc (arm-key session token) arm)
+        (r/ok token))
+      (catch Throwable e
+        (r/err :browser/witness-arm-failed {:cause (.getMessage e)}))))
+
+  (witness-events [_ session token]
+    (try
+      (if-let [arm (get @arms (arm-key session token))]
+        (r/ok (recorded-witness-events arm))
+        (r/err :browser/witness-unknown-arm {:token token}))
+      (catch Throwable e
+        (r/err :browser/witness-read-failed {:cause (.getMessage e)}))))
+
+  (disarm-witness! [_ session token]
+    (try
+      (let [k (arm-key session token)]
+        (when-let [arm (get @arms k)]
+          (disarm-from-page! (page-of session) arm)
+          (swap! arms dissoc k))
+        (r/ok nil))
+      (catch Throwable e
+        (r/err :browser/witness-disarm-failed {:cause (.getMessage e)})))))
 
 (defn driver
   "Construct the Playwright-backed IBrowserDriver."

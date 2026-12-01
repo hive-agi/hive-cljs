@@ -84,6 +84,32 @@
   (bootstrap! [this session source]
     "Install `source` for every document `session` loads. Returns a Result."))
 
+(defprotocol IBrowserNetwork
+  "Optional: watch the traffic the PAGE ITSELF sends and receives.
+
+   The third kind of evidence, and the one neither other channel can give.
+   `IHttpChannel` makes the HARNESS's request (provenance `:harness`); this
+   records the app's own fetch/XHR as the browser emitted it, which is what
+   `the click actually dispatched the call` means.
+
+   A recorder returns method, origin, path, status and a timestamp. Opt-in
+   response projections add a validated UUID and version timestamp as
+   :response/record. Raw headers and payloads stay outside the report."
+  (arm-witness! [this session spec]
+    "Start recording from now, for the declaration `spec`
+     (`schema/WitnessArm`). Returns a Result of an opaque watch token. Arming
+     is MANDATORY before the action a scenario means to witness: a request
+     recorded before the arm is not evidence for it.")
+
+  (witness-events [this session token]
+    "The raw events recorded under `token`, in arrival order, as
+     `[{:request/method :request/url :response/status :at} ...]`. Vector metadata
+     may carry :witness/dropped, the recorder's count of omitted requests.
+     Reading is idempotent — a scenario may witness the same arm more than once.")
+
+  (disarm-witness! [this session token]
+    "Stop recording under `token` and drop what it buffered. Idempotent."))
+
 ;; =============================================================================
 ;; ICljsEval — the runtime channel
 ;; =============================================================================
@@ -310,6 +336,10 @@
 (defn session-bound? [x] (satisfies? ISessionBound x))
 
 (defn page-bootstrap? [x] (satisfies? IPageBootstrap x))
+
+(defn browser-network?
+  "True when this driver can record the page's own traffic."
+  [x] (satisfies? IBrowserNetwork x))
 
 (defn http-channel? [x] (satisfies? IHttpChannel x))
 

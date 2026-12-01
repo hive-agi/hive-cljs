@@ -108,7 +108,10 @@
 
 (defn- driver-state []
   (atom {:sessions 0 :ops [] :closed 0 :marks [] :bootstraps []
-         :page-evals [] :page-value-fn (constantly true)}))
+         :page-evals [] :page-value-fn (constantly true)
+         ;; IBrowserNetwork bookkeeping. Present from the start because
+         ;; `arm-witness!` increments :arms on the very first arm.
+         :arms 0 :armed [] :reads [] :disarmed []}))
 
 (defn driver
   ([] (driver always-pass))
@@ -139,6 +142,68 @@
   [stub f]
   (swap! (:state-ref stub) assoc :page-value-fn f)
   stub)
+
+(defrecord StubWitnessDriver [state-ref outcome-fn scripts]
+  ports/IBrowserDriver
+  (open-session! [_ opts]
+    (swap! state-ref update :sessions inc)
+    (r/ok {:stub-session (:sessions @state-ref) :opts opts}))
+
+  (perform! [_ session op]
+    (swap! state-ref update :ops conj op)
+    (r/ok (outcome-fn session op)))
+
+  (close-session! [_ _]
+    (swap! state-ref update :closed inc)
+    (r/ok nil)))
+
+;; `extend-type`, NOT an inline protocol list on the record.
+;;
+;; A `defrecord` that declares a protocol whose methods were read out of a
+;; `.cljc` source fails to compile in a fresh image -- "Can't define method not
+;; in interfaces" -- because `deftype*` resolves the interface at compile time
+;; against a class that is not there yet. `extend-type` resolves it at run time
+;; and is the form that works for a protocol added after its first implementors.
+(extend-type StubWitnessDriver
+  ports/IBrowserNetwork
+  (arm-witness! [this session spec]
+    (let [state-ref (:state-ref this)
+          ;; `keyword` takes a NAME STRING; a bare long throws.
+          n     (swap! state-ref update :arms inc)
+          token (keyword "arm" (str n))]
+      (swap! state-ref update :armed conj token)
+      (swap! state-ref assoc-in [:arm-at token] (System/currentTimeMillis))
+      (r/ok token)))
+
+  (witness-events [this session token]
+    (let [state-ref (:state-ref this)
+          scripts   (:scripts this)
+          base      (get-in @state-ref [:arm-at token] (System/currentTimeMillis))
+          evs       (if (map? scripts) (get scripts token []) scripts)]
+      (swap! state-ref update :reads conj token)
+      ;; A scripted recorder reports its events as having arrived WHILE ARMED,
+      ;; so each borrows the arm's own clock reading rather than the author's
+      ;; logical ordinal. Without this a fixture's small `:at` falls outside
+      ;; every window the boundary opens from the wall clock, and a recorder
+      ;; that did see the traffic would be judged as having seen none.
+      (r/ok (vec (map-indexed (fn [i e] (assoc e :at (+ base i))) evs)))))
+
+  (disarm-witness! [this session token]
+    (swap! (:state-ref this) update :disarmed conj token)
+    (r/ok nil)))
+
+(defn with-witness
+  "Make `stub` record the page's own traffic, answering `events` (a seq, or a
+   token -> seq map) for every arm.
+
+   A SCRIPTED recorder, never a browser: the verdict is the pure judge's, so a
+   test asserts on the same code a real session runs."
+  [stub events]
+  (->StubWitnessDriver (:state-ref stub) (:outcome-fn stub) events))
+
+(defn arms-taken [stub] (:armed @(:state-ref stub)))
+(defn arms-read [stub] (:reads @(:state-ref stub)))
+(defn arms-disarmed [stub] (:disarmed @(:state-ref stub)))
 
 ;; =============================================================================
 ;; ICljsEval
