@@ -17,6 +17,7 @@
             [clojure.walk :as walk]
             [hive-cljs.step :as step]
             [hive-cljs.http :as http]
+            [hive-cljs.network :as net]
             [hive-cljs.mutation-channel :as mutation-channel])
   (:import [java.io PushbackReader]))
 
@@ -505,9 +506,59 @@
           :elapsed-ms elapsed}
          (:ok decoded)]))))
 
+;; =============================================================================
+;; Browser-witness execution — the page's OWN traffic
+;; =============================================================================
+
+(defn witness-op?
+  "True for an op the browser-witness channel executes."
+  [op]
+  (contains? #{:arm-witness :expect-request} (:op/kind op)))
+
+(defn- perform-witness!
+  "Execute one witness op on `session`'s driver.
+
+   `:arm-witness` starts a bounded capture and returns `:pass`; `:expect-request`
+   READS what that capture recorded and judges it against the declaration — the
+   declaration is the op's own argument, never derived from the traffic.
+
+   A driver with no `IBrowserNetwork` reports `:incomplete`, not `:absent`: an
+   instrument that was never there says nothing about the application."
+  [driver session state op]
+  (let [spec (first (:op/args op))]
+    (cond
+      (nil? driver)
+      {:state :error :detail "a witness step needs a browser session"}
+
+      (not (ports/browser-network? driver))
+      (net/outcome (net/unavailable (:check-id spec)
+                                    "this browser driver cannot record the page's own traffic"))
+
+      (= :arm-witness (:op/kind op))
+      (let [res (ports/arm-witness! driver session (or spec {}))]
+        (if (r/err? res)
+          {:state :error :detail (pr-str res)}
+          (do (swap! state assoc-in [:witness/arm (:check-id spec)]
+                     {:token (:ok res) :armed-at (System/currentTimeMillis)})
+              {:state :pass
+               :detail (str "watching the page's traffic for " (:check-id spec))})))
+
+      :else
+      (let [token (get-in @state [:witness/arm (:check-id spec)])]
+        (if (nil? token)
+          (net/outcome (net/judge nil []))
+          (let [res (ports/witness-events driver session (:token token))]
+            (if (r/err? res)
+              {:state :error :detail (pr-str res)}
+              (net/outcome
+               (net/judge (net/normalize-arm spec (:armed-at token)) (:ok res))))))))))
+
 (defn- outcome-of
   [{:keys [driver cljs-eval] :as deps} state session build-id token rt op]
   (case (:op/channel op)
+    :witness
+    (perform-witness! driver session state op)
+
     :runtime
     (or (when (and token cljs-eval) (runtime-binding deps state build-id token))
         (perform-runtime! cljs-eval build-id op rt))

@@ -10,7 +10,8 @@
             [hive-cljs.watch :as watch]
             [hive-schemas.test :as ht]
             [hive-cljs.coverage :as cov]
-            [clojure.string :as str]))
+            [clojure.string :as str]
+            [malli.util :as mu]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -135,9 +136,16 @@
    :rel (fn [in out] (= (:source-prefixes in) (:coverage/source-prefixes out)))
    :num-tests 100})
 
+(def ^:private build-address-arguments
+  ;; Generate the configuration slice URL discovery reads. Nonempty maps
+  ;; pick an existing build so the property reaches declared ports.
+  [:cat {:gen/fmap (fn [[builds id]] [builds (if (seq builds) (ffirst builds) id)])}
+   [:map-of {:max 4} s/BuildId (mu/select-keys s/BuildSpec [:shadow/id :http-port])]
+   s/BuildId])
+
 (ht/deftrifecta-from-schema build-base-url
   hive-cljs.manifest/build-base-url
-  {:in  [:cat [:map-of s/BuildId s/BuildSpec] s/BuildId]
+  {:in  build-address-arguments
    :out [:maybe s/NonBlankString]
    :rel (fn [[builds id] out]
           (if-let [port (get-in builds [id :http-port])]

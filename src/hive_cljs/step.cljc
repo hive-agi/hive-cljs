@@ -344,6 +344,23 @@
               "{:status 200 :body-includes {..} :body-contains \"..\" :headers {..}}"
               :assert :read-only)])
 
+(def witness-rules
+  "Steps that witness the PAGE's own traffic instead of the harness's.
+
+   `:arm-witness` opens a bounded capture before the action; `:expect-request`
+   judges what it recorded against the declaration written HERE. The two share
+   one datum (`schema/WitnessArm` / `schema/RequestExpect`) so an arm and its
+   assertion cannot drift, and both are declared, never derived from traffic.
+
+   `:expect-request` is an assertion that only observes; `:arm-witness` is an
+   action, since it changes what the run is watching. Neither is read-only in
+   the app-db sense for the arm — it installs a listener."
+  [(data-rule :arm-witness :witness s/WitnessArm
+              "{:check-id :flowers/usage-post :method :post :origin \"http://localhost:8280\" :path \"/api/usage\"}")
+   (data-rule :expect-request :witness s/RequestExpect
+              "{:check-id :flowers/usage-post :method :post :origin \"http://localhost:8280\" :path \"/api/usage\" :status #{200 201}}"
+              :assert :read-only)])
+
 ;; FALLBACK sets for an op that carries no semantic flag — one built by hand,
 ;; or by a third-party rule written before ops carried their semantics. An op
 ;; compiled by a built-in rule states every flag and never reaches these.
@@ -397,6 +414,7 @@
                dom-assertion-rules
                runtime-rules
                http-rules
+               witness-rules
                artifact-rules)))
 
 (defn known-kinds
