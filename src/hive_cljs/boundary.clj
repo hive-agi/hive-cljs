@@ -9,6 +9,7 @@
             [hive-cljs.manifest :as manifest]
             [hive-cljs.plan :as plan]
             [hive-cljs.ports :as ports]
+            [hive-cljs.run-id :as run-id]
             [hive-cljs.verdict :as verdict]
             [hive-dsl.result :as r]
             [hive-cljs.mutation :as mutation]
@@ -571,20 +572,6 @@
     (let [res (ports/perform! driver session op)]
       (if (r/err? res) {:state :error :detail (pr-str res)} (:ok res)))))
 
-(defn- new-run-id
-  "A random UUID string: the default run-id generator."
-  []
-  (str (random-uuid)))
-
-(defn- resolve-run-id
-  "The run id for one `run-plan!` call: the caller's `:run/id` when it is a
-   non-blank string, else one minted by the injected `:run/id-fn` (default a
-   random UUID string). Called once per run."
-  [{:run/keys [id id-fn]}]
-  (if (and (string? id) (not (str/blank? id)))
-    id
-    (str ((or id-fn new-run-id)))))
-
 (defn artifact-kind
   "Artifact kind by file extension: png/jpg/jpeg/gif/webp :image, webm/mp4
    :video, zip :trace, har :har, json :json, log :log, anything else :file."
@@ -641,7 +628,11 @@
          {:run/id    a run id to carry into the report (wins over the generator)
           :run/id-fn a zero-arg function minting the run id (default: a random
                      UUID string)}
-   One id is minted per call and reported as `:run/id`.
+   One id is resolved per call, before any session is opened (`hive-cljs.run-id`),
+   and reported as `:run/id`. A `:run/id` that is a keyword, symbol, UUID or
+   number is coerced to a string; a blank string or any other type is refused
+   as `:run/invalid-run-id` before the session opens. A `:run/id-fn` result that
+   is nil, blank or not a string falls back to the default generator.
 
    A runtime channel reaches the driven page one of two ways. An `ISessionBound`
    channel evaluates INSIDE the session, so it is bound to it and its document
@@ -662,16 +653,23 @@
          build-id       (:plan/build plan)
          ops            (:plan/ops plan)
          last-index     (dec (count ops))
-         started        (System/currentTimeMillis)]
-     (if (and needs-browser? (nil? (:driver deps)))
+         started        (System/currentTimeMillis)
+         id-res         (run-id/resolve-id opts)]
+     (cond
+       (and needs-browser? (nil? (:driver deps)))
        (r/err :run/no-driver {:scenario (:plan/scenario plan)})
+
+       (r/err? id-res)
+       id-res
+
+       :else
        (let [session-res (if needs-browser?
                            (ports/open-session! (:driver deps) (:plan/session plan))
                            (r/ok nil))]
          (if (r/err? session-res)
            session-res
            (let [session (:ok session-res)
-                 run-id  (resolve-run-id opts)
+                 run-id  (:ok id-res)
                  deps    (cond-> deps
                            (and session (ports/session-bound? (:cljs-eval deps)))
                            (update :cljs-eval ports/with-session session))
@@ -728,7 +726,8 @@
                    (let [res (run-scenario! deps manifest id opts)]
                      (if (r/ok? res)
                        (:ok res)
-                       {:run/scenario id :run/state :error
+                       {:run/id (:ok (run-id/resolve-id opts))
+                        :run/scenario id :run/state :error
                         :run/steps [] :run/error res})))
                  ids)))))
 

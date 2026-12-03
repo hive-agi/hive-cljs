@@ -3,8 +3,10 @@
    runtime steps executes across two ports and produces one report.
 
    Both ports are stubs — the test names no vendor."
-  (:require [clojure.test :refer [deftest is testing]]
+  (:require [clojure.string :as str]
+            [clojure.test :refer [deftest is testing]]
             [hive-cljs.boundary :as boundary]
+            [hive-cljs.run-id]
             [hive-cljs.dialect.source :as source]
             [hive-cljs.fixtures :as fix]
             [hive-cljs.plan :as plan]
@@ -175,6 +177,59 @@
                                            fix/manifest :login {:run/id "f"}))]
       (is (= :fail (:run/state rep)))
       (is (= "f" (:run/id rep))))))
+
+(deftest run-id-is-resolved-before-the-session-opens
+  (testing "a throwing :run/id-fn opens no session"
+    (let [d (deps)]
+      (is (thrown? clojure.lang.ExceptionInfo
+                   (boundary/run-scenario! d fix/manifest :login
+                                           {:run/id-fn #(throw (ex-info "boom" {}))})))
+      (is (= 0 (stub/sessions-opened (:driver d))))
+      (is (= 0 (stub/sessions-closed (:driver d))))))
+  (testing "a refused :run/id opens no session"
+    (let [d   (deps)
+          res (boundary/run-scenario! d fix/manifest :login {:run/id "  "})]
+      (is (r/err? res))
+      (is (= 0 (stub/sessions-opened (:driver d)))))))
+
+(deftest an-unusable-generated-id-falls-back-to-the-default
+  (doseq [bad [nil "" "   " :kw 42 {:a 1}]]
+    (let [rep (:ok (boundary/run-scenario! (deps) fix/manifest :login
+                                           {:run/id-fn (constantly bad)}))]
+      (is (string? (:run/id rep)) (pr-str bad))
+      (is (not (str/blank? (:run/id rep))) (pr-str bad))
+      (is (m/validate s/RunReport rep) (pr-str bad)))))
+
+(deftest a-caller-run-id-is-coerced-or-refused
+  (testing "keyword, symbol, UUID and number are coerced to their string form"
+    (let [u (random-uuid)]
+      (doseq [[in out] [[:a/b "a/b"] [:plain "plain"] ['sym "sym"] ['ns/sym "ns/sym"]
+                        [u (str u)] [42 "42"]]]
+        (let [rep (:ok (boundary/run-scenario! (deps) fix/manifest :login {:run/id in}))]
+          (is (= out (:run/id rep)) (pr-str in))
+          (is (m/validate s/RunReport rep))))))
+  (testing "a blank string or any other type is refused, never replaced"
+    (doseq [bad ["" "  " {:a 1} [1] true #{}]]
+      (let [d   (deps)
+            res (boundary/run-scenario! d fix/manifest :login {:run/id bad})]
+        (is (r/err? res) (pr-str bad))
+        (is (= :run/invalid-run-id (:error res)) (pr-str bad))
+        (is (= bad (:value res)) (pr-str bad))
+        (is (= 0 (stub/sessions-opened (:driver d))) (pr-str bad))))))
+
+(deftest every-report-run-scenarios-emits-has-an-id
+  (let [reps (:ok (boundary/run-scenarios! (deps) fix/manifest [:login :nope :dashboard :nope2]
+                                           {:run/id-fn (let [n (atom 0)] #(str "r" (swap! n inc)))}))]
+    (is (= 4 (count reps)))
+    (is (every? #(and (string? (:run/id %)) (seq (:run/id %))) reps))
+    (is (= 4 (count (distinct (map :run/id reps)))))
+    (testing "the error branch mints its own id by default"
+      (let [reps (:ok (boundary/run-scenarios! (deps) fix/manifest [:nope :nope2]))]
+        (is (every? #(seq (:run/id %)) reps))
+        (is (not= (:run/id (first reps)) (:run/id (second reps))))))))
+
+(deftest default-run-ids-are-distinct
+  (is (= 2000 (count (distinct (repeatedly 2000 hive-cljs.run-id/generate))))))
 
 (defn- sha256-of [^bytes bs]
   (apply str (map #(format "%02x" (bit-and % 0xff))
