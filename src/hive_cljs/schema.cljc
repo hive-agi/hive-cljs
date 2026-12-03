@@ -589,13 +589,32 @@
 (def RunState
   [:enum :pass :fail :error :incomplete])
 
+(def ArtifactKind
+  "What an artifact file is, by its extension."
+  [:enum :image :video :trace :har :json :log :file])
+
+(def ArtifactRecord
+  "One artifact a run produced. A file that exists carries its `:sha256` (hex)
+   and `:bytes`; a path that does not exist carries `:missing? true` and neither."
+  [:map {:closed true}
+   [:path NonBlankString]
+   [:kind ArtifactKind]
+   [:sha256 {:optional true} [:re #"^[0-9a-f]{64}$"]]
+   [:bytes {:optional true} [:int {:min 0}]]
+   [:missing? {:optional true} :boolean]])
+
 (def RunReport
+  "`:run/artifacts` (bare path strings) keeps its shape; `:run/id` and
+   `:run/artifact-records` are additive and optional, so a report without them
+   still conforms."
   [:map {:closed true}
    [:run/scenario ScenarioId]
    [:run/state RunState]
    [:run/steps [:vector StepResult]]
    [:run/elapsed-ms {:optional true} Millis]
-   [:run/artifacts {:optional true} [:vector NonBlankString]]])
+   [:run/artifacts {:optional true} [:vector NonBlankString]]
+   [:run/id {:optional true} NonBlankString]
+   [:run/artifact-records {:optional true} [:vector ArtifactRecord]]])
 
 ;; =============================================================================
 ;; Watch decisions
