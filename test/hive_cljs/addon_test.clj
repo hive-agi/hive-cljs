@@ -6,7 +6,9 @@
             [hive-cljs.addon.handlers :as h]
             [hive-cljs.addon.registry :as registry]
             [hive-dsl.result :as r]
-            [hive-cljs.fixtures]))
+            [hive-cljs.fixtures]
+            [hive-cljs.stub.ports :as stub]
+            [hive-cljs.system :as system]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -24,9 +26,9 @@
 (deftest e2e-run-names-the-run-it-made
   (let [stubbed (fn [_params f] (f {:manifest hive-cljs.fixtures/manifest}))]
     (with-redefs [hive-cljs.addon.handlers/with-session stubbed
-                  hive-cljs.system/run-deps (fn [_] {:driver (hive-cljs.stub.ports/driver)
-                                                     :cljs-eval (hive-cljs.stub.ports/cljs-eval (constantly true))
-                                                     :build-tool (hive-cljs.stub.ports/build-tool)})]
+                  system/run-deps (fn [_] {:driver (stub/driver)
+                                           :cljs-eval (stub/cljs-eval (constantly true))
+                                           :build-tool (stub/build-tool)})]
       (let [one (:ok (h/e2e-run {:scenario "login"}))
             two (:ok (h/e2e-run {:tags "smoke"}))]
         (is (seq (:run-id one)))
