@@ -40,8 +40,10 @@
       (swap! state-ref assoc-in [:last-run (:event/build event)] (:event/at event))
       (let [res (boundary/run-scenarios! deps manifest to-run)]
         (doseq [rep (if (r/ok? res) (:ok res) [])]
-          (log/info "hive-cljs watch:" (verdict/summarize rep))
-          (record! state-ref {:at (now) :report rep}))
+          (log/info "hive-cljs watch:" (verdict/summarize rep)
+                    (if-let [id (:run/id rep)] (str "[run " id "]") ""))
+          (record! state-ref (cond-> {:at (now) :report rep}
+                               (:run/id rep) (assoc :run-id (:run/id rep)))))
         (swap! state-ref assoc :last-reports (if (r/ok? res) (:ok res) []))))
     decisions))
 

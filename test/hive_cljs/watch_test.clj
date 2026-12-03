@@ -100,3 +100,15 @@
     (stub/emit-build! bt (fix/failed-status) 10000)
     (is (zero? (stub/sessions-opened drv)))
     (supervisor/stop! sup)))
+
+(deftest the-watcher-logs-each-run-under-its-run-id
+  (let [bt   (stub/build-tool)
+        sup  (:ok (supervisor/start! fix/manifest {:build-tool bt :driver (stub/driver)
+                                                   :cljs-eval (stub/cljs-eval (constantly true))}))]
+    (stub/emit-build! bt (fix/completed-status) 10000)
+    (let [entries (filter :report (:log (:ok (supervisor/status sup))))
+          ids     (keep :run-id entries)]
+      (is (= 1 (count entries)))
+      (is (= (map #(get-in % [:report :run/id]) entries) ids))
+      (is (every? seq ids)))
+    (supervisor/stop! sup)))

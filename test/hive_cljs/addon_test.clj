@@ -5,7 +5,8 @@
             [hive-cljs.addon :as addon]
             [hive-cljs.addon.handlers :as h]
             [hive-cljs.addon.registry :as registry]
-            [hive-dsl.result :as r]))
+            [hive-dsl.result :as r]
+            [hive-cljs.fixtures]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -19,6 +20,19 @@
     (is (contains? (proto/capabilities a) :tools))
     (is (= #{} (proto/excluded-tools a)))
     (is (= {} (proto/hooks a)))))
+
+(deftest e2e-run-names-the-run-it-made
+  (let [stubbed (fn [_params f] (f {:manifest hive-cljs.fixtures/manifest}))]
+    (with-redefs [hive-cljs.addon.handlers/with-session stubbed
+                  hive-cljs.system/run-deps (fn [_] {:driver (hive-cljs.stub.ports/driver)
+                                                     :cljs-eval (hive-cljs.stub.ports/cljs-eval (constantly true))
+                                                     :build-tool (hive-cljs.stub.ports/build-tool)})]
+      (let [one (:ok (h/e2e-run {:scenario "login"}))
+            two (:ok (h/e2e-run {:tags "smoke"}))]
+        (is (seq (:run-id one)))
+        (is (= (:run-id one) (get-in one [:report :run/id])))
+        (is (= (mapv :run/id (:reports two)) (:run-ids two)))
+        (is (every? seq (:run-ids two)))))))
 
 (deftest initialize-is-idempotent
   (let [a (addon/addon-ctor {})

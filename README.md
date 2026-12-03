@@ -289,6 +289,21 @@ fixpoints.
 Full reference with runnable examples: **[docs/fit.md](docs/fit.md)**. The worked
 example of a real gate is plato's `gate/plato/fit_gate_test.clj`.
 
+## Run ids and artifact records
+
+Every `RunReport` from `run-plan!` / `run-scenario!` carries a `:run/id`, so a
+re-run can be told from the first run and a report can be linked to a card.
+Pass your own with `{:run/id "card-42/run-1"}` in the options (it wins); else
+one id per run is minted by `:run/id-fn` (default: a random UUID string). The
+`cljs e2e run` result shows it as `:run-id` (`:run-ids` for a tag run), and the
+watcher logs it beside each summary.
+
+`:run/artifacts` is unchanged (path strings). Beside it, `:run/artifact-records`
+types each distinct artifact: `{:path :kind :sha256 :bytes}`, with `:kind` one
+of `:image :video :trace :har :json :log :file` by extension. A path that does
+not exist is kept as `{:path … :kind … :missing? true}` with no hash. Both keys
+are optional, so a report without them still validates.
+
 ## Installing
 
 One line in the host's `local.deps.edn`:

@@ -125,7 +125,10 @@
                   (manifest/scenarios (:manifest s)))))))
 
 (defn e2e-run
-  "Run one scenario by id, or every scenario matching :tags."
+  "Run one scenario by id, or every scenario matching :tags.
+
+   The result names each run by its `:run/id` (`:run-id` for one scenario,
+   `:run-ids` for a tag run) beside the summary and the full report(s)."
   [params]
   (with-session
     params
@@ -136,10 +139,12 @@
             tags (->tags (:tags params))]
         (cond
           id   (r/bind (boundary/run-scenario! deps m id)
-                       (fn [rep] (r/ok {:summary (verdict/summarize rep) :report rep})))
+                       (fn [rep] (r/ok (cond-> {:summary (verdict/summarize rep) :report rep}
+                                         (:run/id rep) (assoc :run-id (:run/id rep))))))
           (seq tags)
           (r/bind (boundary/run-tagged! deps m tags)
                   (fn [reps] (r/ok {:summary (mapv verdict/summarize reps)
+                                    :run-ids (mapv :run/id reps)
                                     :reports reps})))
           :else (r/err :params/missing {:param :scenario :alt :tags}))))))
 
