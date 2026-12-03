@@ -11,7 +11,9 @@
             [hive-cljs.ports :as ports]
             [hive-cljs.stub.ports :as stub]
             [hive-cljs.verdict :as verdict]
-            [hive-dsl.result :as r]))
+            [hive-dsl.result :as r]
+            [malli.core :as m]
+            [hive-cljs.schema :as s]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -141,6 +143,38 @@
   (let [p (:ok (plan/plan-for-id fix/manifest :dashboard))]
     (is (not (plan/needs-runtime? p)))
     (is (verdict/run-ok? (:ok (boundary/run-plan! (deps) p))))))
+
+(deftest a-run-carries-one-run-id
+  (testing "a caller-supplied :run/id is the id reported"
+    (let [rep (:ok (boundary/run-scenario! (deps) fix/manifest :login {:run/id "card-42/run-1"}))]
+      (is (= "card-42/run-1" (:run/id rep)))))
+  (testing "the supplied id wins over an injected generator"
+    (let [rep (:ok (boundary/run-scenario! (deps) fix/manifest :login
+                                           {:run/id "mine" :run/id-fn (constantly "gen")}))]
+      (is (= "mine" (:run/id rep)))))
+  (testing "the injected generator is asserted as a value, called once per run"
+    (let [calls (atom 0)
+          rep   (:ok (boundary/run-scenario! (deps) fix/manifest :login
+                                             {:run/id-fn #(str "run-" (swap! calls inc))}))]
+      (is (= "run-1" (:run/id rep)))
+      (is (= 1 @calls))))
+  (testing "two runs of one scenario get different ids by default"
+    (let [a (:ok (boundary/run-scenario! (deps) fix/manifest :login))
+          b (:ok (boundary/run-scenario! (deps) fix/manifest :login))]
+      (is (string? (:run/id a)))
+      (is (seq (:run/id a)))
+      (is (not= (:run/id a) (:run/id b)))
+      (is (m/validate s/RunReport a))))
+  (testing "run-scenarios! mints one id per scenario, ignoring a single :run/id"
+    (let [reps (:ok (boundary/run-scenarios! (deps) fix/manifest [:login :dashboard]
+                                             {:run/id "one"}))]
+      (is (= 2 (count (distinct (map :run/id reps)))))
+      (is (not-any? #{"one"} (map :run/id reps)))))
+  (testing "a failed run still carries its id"
+    (let [rep (:ok (boundary/run-scenario! (deps (stub/fail-on :click) (constantly true))
+                                           fix/manifest :login {:run/id "f"}))]
+      (is (= :fail (:run/state rep)))
+      (is (= "f" (:run/id rep))))))
 
 ;; =============================================================================
 ;; Forms cross into source only inside the channel adapter

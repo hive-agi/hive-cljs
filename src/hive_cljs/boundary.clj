@@ -571,11 +571,31 @@
     (let [res (ports/perform! driver session op)]
       (if (r/err? res) {:state :error :detail (pr-str res)} (:ok res)))))
 
+(defn- new-run-id
+  "A random UUID string: the default run-id generator."
+  []
+  (str (random-uuid)))
+
+(defn- resolve-run-id
+  "The run id for one `run-plan!` call: the caller's `:run/id` when it is a
+   non-blank string, else one minted by the injected `:run/id-fn` (default a
+   random UUID string). Called once per run."
+  [{:run/keys [id id-fn]}]
+  (if (and (string? id) (not (str/blank? id)))
+    id
+    (str ((or id-fn new-run-id)))))
+
 (defn run-plan!
   "Execute a RunPlan against injected ports. Returns a Result of a RunReport.
 
    deps: {:driver IBrowserDriver (required when the plan has browser ops)
           :cljs-eval ICljsEval   (required when the plan has runtime ops)}
+
+   opts (optional third argument):
+         {:run/id    a run id to carry into the report (wins over the generator)
+          :run/id-fn a zero-arg function minting the run id (default: a random
+                     UUID string)}
+   One id is minted per call and reported as `:run/id`.
 
    A runtime channel reaches the driven page one of two ways. An `ISessionBound`
    channel evaluates INSIDE the session, so it is bound to it and its document
@@ -587,74 +607,83 @@
    With `:app-db-schema` configured, a passing step is re-checked against that
    schema before it counts as green. Steps after the first failure are reported
    as :skipped."
-  [deps plan]
-  (let [channels       (plan/channels-used plan)
-        needs-browser? (contains? channels :browser)
-        needs-runtime? (contains? channels :runtime)
-        rt             (:plan/runtime plan)
-        build-id       (:plan/build plan)
-        ops            (:plan/ops plan)
-        last-index     (dec (count ops))
-        started        (System/currentTimeMillis)]
-    (if (and needs-browser? (nil? (:driver deps)))
-      (r/err :run/no-driver {:scenario (:plan/scenario plan)})
-      (let [session-res (if needs-browser?
-                          (ports/open-session! (:driver deps) (:plan/session plan))
-                          (r/ok nil))]
-        (if (r/err? session-res)
-          session-res
-          (let [session (:ok session-res)
-                deps    (cond-> deps
-                          (and session (ports/session-bound? (:cljs-eval deps)))
-                          (update :cljs-eval ports/with-session session))
-                _       (bootstrap-channel! deps session)
-                token   (when (and session needs-runtime? (affinity-possible? deps))
-                          (let [t (str (random-uuid))]
-                            (when (r/ok? (ports/mark-session! (:driver deps) session t)) t)))
-                state   (atom {})]
-            (try
-              (let [{:keys [results artifacts]}
-                    (reduce
-                     (fn [{:keys [halted] :as acc} [idx op]]
-                       (if halted
-                         (update acc :results conj
-                                 (verdict/skipped-result idx op "earlier step failed"))
-                         (let [raw     (outcome-of deps state session build-id token rt op)
-                               outcome (or (when (and (= :pass (:state raw))
-                                                      (invariant-applies? rt op (= idx last-index)))
-                                             (some-> (check-invariant! (:cljs-eval deps) build-id rt)
-                                                     (assoc :elapsed-ms (:elapsed-ms raw))))
-                                           raw)
-                               result  (verdict/step-result idx op outcome)]
-                           (-> acc
-                               (assoc :halted (contains? #{:fail :error} (:step/state result)))
-                               (update :results conj result)
-                               (update :artifacts into (:artifacts raw))))))
-                     {:halted false :results [] :artifacts []}
-                     (map-indexed vector ops))]
-                (r/ok (verdict/report (:plan/scenario plan) results
-                                      {:elapsed-ms (- (System/currentTimeMillis) started)
-                                       :artifacts artifacts})))
-              (finally
-                (when token (ports/unbind-runtime! (:cljs-eval deps)))
-                (when session (ports/close-session! (:driver deps) session))))))))))
+  ([deps plan] (run-plan! deps plan {}))
+  ([deps plan opts]
+   (let [channels       (plan/channels-used plan)
+         needs-browser? (contains? channels :browser)
+         needs-runtime? (contains? channels :runtime)
+         rt             (:plan/runtime plan)
+         build-id       (:plan/build plan)
+         ops            (:plan/ops plan)
+         last-index     (dec (count ops))
+         started        (System/currentTimeMillis)]
+     (if (and needs-browser? (nil? (:driver deps)))
+       (r/err :run/no-driver {:scenario (:plan/scenario plan)})
+       (let [session-res (if needs-browser?
+                           (ports/open-session! (:driver deps) (:plan/session plan))
+                           (r/ok nil))]
+         (if (r/err? session-res)
+           session-res
+           (let [session (:ok session-res)
+                 run-id  (resolve-run-id opts)
+                 deps    (cond-> deps
+                           (and session (ports/session-bound? (:cljs-eval deps)))
+                           (update :cljs-eval ports/with-session session))
+                 _       (bootstrap-channel! deps session)
+                 token   (when (and session needs-runtime? (affinity-possible? deps))
+                           (let [t (str (random-uuid))]
+                             (when (r/ok? (ports/mark-session! (:driver deps) session t)) t)))
+                 state   (atom {})]
+             (try
+               (let [{:keys [results artifacts]}
+                     (reduce
+                      (fn [{:keys [halted] :as acc} [idx op]]
+                        (if halted
+                          (update acc :results conj
+                                  (verdict/skipped-result idx op "earlier step failed"))
+                          (let [raw     (outcome-of deps state session build-id token rt op)
+                                outcome (or (when (and (= :pass (:state raw))
+                                                       (invariant-applies? rt op (= idx last-index)))
+                                              (some-> (check-invariant! (:cljs-eval deps) build-id rt)
+                                                      (assoc :elapsed-ms (:elapsed-ms raw))))
+                                            raw)
+                                result  (verdict/step-result idx op outcome)]
+                            (-> acc
+                                (assoc :halted (contains? #{:fail :error} (:step/state result)))
+                                (update :results conj result)
+                                (update :artifacts into (:artifacts raw))))))
+                      {:halted false :results [] :artifacts []}
+                      (map-indexed vector ops))]
+                 (r/ok (verdict/report (:plan/scenario plan) results
+                                       {:elapsed-ms (- (System/currentTimeMillis) started)
+                                        :artifacts artifacts
+                                        :run-id run-id})))
+               (finally
+                 (when token (ports/unbind-runtime! (:cljs-eval deps)))
+                 (when session (ports/close-session! (:driver deps) session)))))))))))
 
 (defn run-scenario!
-  "Manifest + scenario id → Result of a RunReport."
-  [deps manifest scenario-id]
-  (r/bind (plan/plan-for-id manifest scenario-id)
-          #(run-plan! deps %)))
+  "Manifest + scenario id → Result of a RunReport. `opts` are `run-plan!`'s
+   options (`:run/id`, `:run/id-fn`)."
+  ([deps manifest scenario-id] (run-scenario! deps manifest scenario-id {}))
+  ([deps manifest scenario-id opts]
+   (r/bind (plan/plan-for-id manifest scenario-id)
+           #(run-plan! deps % opts))))
 
 (defn run-scenarios!
-  "Run several scenarios, collecting every report (no short-circuit)."
-  [deps manifest ids]
-  (r/ok (mapv (fn [id]
-                (let [res (run-scenario! deps manifest id)]
-                  (if (r/ok? res)
-                    (:ok res)
-                    {:run/scenario id :run/state :error
-                     :run/steps [] :run/error res})))
-              ids)))
+  "Run several scenarios, collecting every report (no short-circuit).
+   `opts` are `run-plan!`'s options, except `:run/id`: one id cannot name
+   several runs, so each scenario mints its own through `:run/id-fn`."
+  ([deps manifest ids] (run-scenarios! deps manifest ids {}))
+  ([deps manifest ids opts]
+   (let [opts (dissoc opts :run/id)]
+     (r/ok (mapv (fn [id]
+                   (let [res (run-scenario! deps manifest id opts)]
+                     (if (r/ok? res)
+                       (:ok res)
+                       {:run/scenario id :run/state :error
+                        :run/steps [] :run/error res})))
+                 ids)))))
 
 (defn run-tagged!
   "Run every scenario carrying any of `tags`."
