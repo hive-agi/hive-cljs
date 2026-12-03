@@ -585,6 +585,52 @@
     id
     (str ((or id-fn new-run-id)))))
 
+(defn artifact-kind
+  "Artifact kind by file extension: png/jpg/jpeg/gif/webp :image, webm/mp4
+   :video, zip :trace, har :har, json :json, log :log, anything else :file."
+  [path]
+  (let [ext (some-> (re-find #"\.([^./\\]+)$" (str path)) second str/lower-case)]
+    (case ext
+      ("png" "jpg" "jpeg" "gif" "webp") :image
+      ("webm" "mp4")                    :video
+      "zip"                             :trace
+      "har"                             :har
+      "json"                            :json
+      "log"                             :log
+      :file)))
+
+(defn- sha256-hex
+  "Hex SHA-256 of a file, streamed."
+  [^java.io.File f]
+  (let [md  (java.security.MessageDigest/getInstance "SHA-256")
+        buf (byte-array 8192)]
+    (with-open [in (io/input-stream f)]
+      (loop []
+        (let [n (.read in buf)]
+          (when (pos? n)
+            (.update md buf 0 n)
+            (recur)))))
+    (apply str (map #(format "%02x" (bit-and % 0xff)) (.digest md)))))
+
+(defn artifact-record
+  "One artifact path → `schema/ArtifactRecord`. A file that exists carries its
+   `:sha256` and `:bytes`; anything else (absent, a directory, unreadable) is
+   listed with `:missing? true` and no hash — never dropped."
+  [path]
+  (let [f    (io/file (str path))
+        kind (artifact-kind path)]
+    (if-let [rec (when (.isFile f)
+                   (try {:path (str path) :kind kind
+                         :sha256 (sha256-hex f) :bytes (.length f)}
+                        (catch Exception _ nil)))]
+      rec
+      {:path (str path) :kind kind :missing? true})))
+
+(defn artifact-records
+  "Artifact paths → a vector of records, in order, one per distinct path."
+  [paths]
+  (mapv artifact-record (distinct (remove str/blank? (map str paths)))))
+
 (defn run-plan!
   "Execute a RunPlan against injected ports. Returns a Result of a RunReport.
 
@@ -657,7 +703,8 @@
                  (r/ok (verdict/report (:plan/scenario plan) results
                                        {:elapsed-ms (- (System/currentTimeMillis) started)
                                         :artifacts artifacts
-                                        :run-id run-id})))
+                                        :run-id run-id
+                                        :artifact-records (artifact-records artifacts)})))
                (finally
                  (when token (ports/unbind-runtime! (:cljs-eval deps)))
                  (when session (ports/close-session! (:driver deps) session)))))))))))

@@ -176,6 +176,46 @@
       (is (= :fail (:run/state rep)))
       (is (= "f" (:run/id rep))))))
 
+(defn- sha256-of [^bytes bs]
+  (apply str (map #(format "%02x" (bit-and % 0xff))
+                  (.digest (java.security.MessageDigest/getInstance "SHA-256") bs))))
+
+(deftest artifact-records-hash-what-exists-and-mark-what-does-not
+  (let [dir  (.toFile (java.nio.file.Files/createTempDirectory
+                       "runid-art" (make-array java.nio.file.attribute.FileAttribute 0)))
+        shot (java.io.File. dir "shot.png")
+        gone (java.io.File. dir "trace.zip")]
+    (spit shot "hello")
+    (testing "kind comes from the extension"
+      (is (= [:image :video :video :trace :har :json :log :file :file]
+             (mapv boundary/artifact-kind
+                   ["a.png" "a.webm" "a.MP4" "a.zip" "a.har" "a.json" "a.log" "a.txt" "noext"]))))
+    (testing "an existing file carries sha256 and bytes"
+      (is (= {:path (str shot) :kind :image
+              :sha256 (sha256-of (.getBytes "hello" "UTF-8")) :bytes 5}
+             (boundary/artifact-record (str shot)))))
+    (testing "a missing path is listed, flagged, and has no sha"
+      (is (= {:path (str gone) :kind :trace :missing? true}
+             (boundary/artifact-record (str gone)))))
+    (testing "records keep order and never drop a path"
+      (is (= [(str shot) (str gone)]
+             (mapv :path (boundary/artifact-records [(str shot) (str gone) (str shot)])))))
+    (testing "a run report carries both the path strings and the records"
+      (let [d   (deps (fn [_ _] {:state :pass :artifacts [(str shot) (str gone)]})
+                      (constantly true))
+            rep (:ok (boundary/run-scenario! d fix/manifest :dashboard))]
+        (testing "the legacy path list keeps its shape (one entry per step artifact)"
+          (is (every? #{(str shot) (str gone)} (:run/artifacts rep)))
+          (is (seq (:run/artifacts rep))))
+        (testing "records are one per distinct path"
+          (is (= [(str shot) (str gone)] (mapv :path (:run/artifact-records rep)))))
+        (is (= [:image :trace] (mapv :kind (:run/artifact-records rep))))
+        (is (true? (:missing? (second (:run/artifact-records rep)))))
+        (is (m/validate s/RunReport rep) (pr-str (m/explain s/RunReport rep)))))
+    (testing "no artifacts, no records key"
+      (is (not (contains? (:ok (boundary/run-scenario! (deps) fix/manifest :login))
+                          :run/artifact-records))))))
+
 ;; =============================================================================
 ;; Forms cross into source only inside the channel adapter
 ;; =============================================================================
