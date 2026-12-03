@@ -271,6 +271,39 @@
       (is (not (contains? (:ok (boundary/run-scenario! (deps) fix/manifest :login))
                           :run/artifact-records))))))
 
+(deftest artifact-bytes-are-the-bytes-digested-and-unhashed-records-say-why
+  (let [dir  (.toFile (java.nio.file.Files/createTempDirectory
+                       "runid-art2" (make-array java.nio.file.attribute.FileAttribute 0)))
+        big  (java.io.File. dir "big.log")
+        sub  (java.io.File. dir "sub.png")
+        gone (java.io.File. dir "gone.zip")
+        data (byte-array (+ 8192 8192 123) (byte 7))]
+    (with-open [o (java.io.FileOutputStream. big)] (.write o data))
+    (.mkdir sub)
+    (testing ":bytes equals the digested count, across several buffer reads"
+      (let [rec (boundary/artifact-record (str big))]
+        (is (= (alength data) (:bytes rec)))
+        (is (= (sha256-of data) (:sha256 rec)))))
+    (testing "a directory is :not-a-file"
+      (is (= {:path (str sub) :kind :image :missing? true :reason :not-a-file}
+             (boundary/artifact-record (str sub)))))
+    (testing "an absent path is missing; no :reason means absent; no hash"
+      (let [rec (boundary/artifact-record (str gone))]
+        (is (true? (:missing? rec)))
+        (is (not (contains? rec :sha256)))
+        (is (contains? #{nil :absent} (:reason rec)))))
+    (testing "a file that cannot be read is :unreadable"
+      (let [f (java.io.File. dir "locked.json")]
+        (spit f "x")
+        (.setReadable f false false)
+        (when-not (.canRead f)
+          (is (= :unreadable (:reason (boundary/artifact-record (str f))))))))
+    (testing "records with and without :reason validate"
+      (doseq [rec [(boundary/artifact-record (str big))
+                   (boundary/artifact-record (str sub))
+                   {:path "a.png" :kind :image :missing? true}]]
+        (is (m/validate s/ArtifactRecord rec) (pr-str rec))))))
+
 ;; =============================================================================
 ;; Forms cross into source only inside the channel adapter
 ;; =============================================================================

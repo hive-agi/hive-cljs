@@ -112,3 +112,8 @@
       (is (= (map #(get-in % [:report :run/id]) entries) ids))
       (is (every? seq ids)))
     (supervisor/stop! sup)))
+
+(deftest the-log-line-has-no-trailing-space-without-an-id
+  (let [rep {:run/scenario :s :run/state :pass :run/steps []}]
+    (is (not (clojure.string/ends-with? (supervisor/run-line rep) " ")))
+    (is (clojure.string/ends-with? (supervisor/run-line (assoc rep :run/id "abc")) "[run abc]"))))

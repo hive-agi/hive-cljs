@@ -586,32 +586,45 @@
       "log"                             :log
       :file)))
 
-(defn- sha256-hex
-  "Hex SHA-256 of a file, streamed."
+(defn- digest-file
+  "`{:sha256 hex :bytes n}` of a file, streamed; `:bytes` counts the bytes the
+   digest actually covered, inside the read loop."
   [^java.io.File f]
   (let [md  (java.security.MessageDigest/getInstance "SHA-256")
         buf (byte-array 8192)]
     (with-open [in (io/input-stream f)]
-      (loop []
+      (loop [total 0]
         (let [n (.read in buf)]
-          (when (pos? n)
-            (.update md buf 0 n)
-            (recur)))))
-    (apply str (map #(format "%02x" (bit-and % 0xff)) (.digest md)))))
+          (if (pos? n)
+            (do (.update md buf 0 n)
+                (recur (+ total n)))
+            {:sha256 (apply str (map #(format "%02x" (bit-and % 0xff)) (.digest md)))
+             :bytes  total}))))))
 
 (defn artifact-record
-  "One artifact path → `schema/ArtifactRecord`. A file that exists carries its
-   `:sha256` and `:bytes`; anything else (absent, a directory, unreadable) is
-   listed with `:missing? true` and no hash — never dropped."
+  "One artifact path → `schema/ArtifactRecord`. A regular file that could be read
+   carries its `:sha256` and `:bytes` (the bytes digested). Anything else is
+   listed, never dropped, with `:missing? true` and no hash. A `:reason` says
+   why: `:not-a-file` (a directory, FIFO, symlink loop...) or `:unreadable`; an
+   absent path carries no `:reason` (no reason means `:absent`). Symbolic links
+   are followed."
   [path]
   (let [f    (io/file (str path))
-        kind (artifact-kind path)]
-    (if-let [rec (when (.isFile f)
-                   (try {:path (str path) :kind kind
-                         :sha256 (sha256-hex f) :bytes (.length f)}
-                        (catch Exception _ nil)))]
-      rec
-      {:path (str path) :kind kind :missing? true})))
+        kind (artifact-kind path)
+        base {:path (str path) :kind kind}
+        gone (fn [reason] (assoc base :missing? true :reason reason))]
+    (cond
+      (.isFile f)
+      (try (merge base (digest-file f))
+           (catch Exception _ (gone :unreadable)))
+
+      (or (.exists f) (java.nio.file.Files/isSymbolicLink (.toPath f)))
+      (gone :not-a-file)
+
+      ;; An absent path keeps the original shape, {:path :kind :missing? true}:
+      ;; no :reason means :absent (an existing assertion pins that exact map).
+      :else
+      (assoc base :missing? true))))
 
 (defn artifact-records
   "Artifact paths → a vector of records, in order, one per distinct path."

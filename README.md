@@ -301,8 +301,15 @@ watcher logs it beside each summary.
 `:run/artifacts` is unchanged (path strings). Beside it, `:run/artifact-records`
 types each distinct artifact: `{:path :kind :sha256 :bytes}`, with `:kind` one
 of `:image :video :trace :har :json :log :file` by extension. A path that does
-not exist is kept as `{:path … :kind … :missing? true}` with no hash. Both keys
-are optional, so a report without them still validates.
+not exist is kept as `{:path … :kind … :missing? true}` with no hash; a
+directory, a FIFO or an unreadable file is kept the same way with a `:reason`
+(`:not-a-file` or `:unreadable`; no `:reason` means `:absent`). `:bytes` is the
+count of bytes the hash covers. Both keys are optional, so a report without
+them still validates.
+
+Hashing is linear in file size with no cap, and records are built before the
+session closes, so an artifact a driver finalises at close (a video) must not
+be listed until that is changed. Symbolic links in artifact paths are followed.
 
 ## Installing
 

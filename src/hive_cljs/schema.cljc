@@ -594,14 +594,19 @@
   [:enum :image :video :trace :har :json :log :file])
 
 (def ArtifactRecord
-  "One artifact a run produced. A file that exists carries its `:sha256` (hex)
-   and `:bytes`; a path that does not exist carries `:missing? true` and neither."
+  "One artifact a run produced. A file that was hashed carries its `:sha256`
+   (hex) and `:bytes`, the count of bytes the hash covers. A record that was not
+   hashed carries `:missing? true` and neither; its optional `:reason` says why:
+   `:absent` (no such path), `:not-a-file` (a directory, FIFO, symlink loop...)
+   or `:unreadable` (could not be read). A record without `:reason` still
+   validates."
   [:map {:closed true}
    [:path NonBlankString]
    [:kind ArtifactKind]
    [:sha256 {:optional true} [:re #"^[0-9a-f]{64}$"]]
    [:bytes {:optional true} [:int {:min 0}]]
-   [:missing? {:optional true} :boolean]])
+   [:missing? {:optional true} :boolean]
+   [:reason {:optional true} [:enum :absent :not-a-file :unreadable]]])
 
 (def RunReport
   "`:run/artifacts` (bare path strings) keeps its shape; `:run/id` and

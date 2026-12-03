@@ -25,6 +25,13 @@
   (swap! state-ref update :log
          (fn [l] (vec (take-last log-limit (conj (or l []) entry))))))
 
+(defn run-line
+  "The watcher's log line for one report: the summary, then `[run <id>]` when the
+   report has an id. No trailing space when it has none."
+  [rep]
+  (str "hive-cljs watch: " (verdict/summarize rep)
+       (when-let [id (:run/id rep)] (str " [run " id "]"))))
+
 (defn handle-event!
   "Fold one build event: decide, run what the decisions ask for, log the outcome.
    Returns the decisions taken."
@@ -40,8 +47,7 @@
       (swap! state-ref assoc-in [:last-run (:event/build event)] (:event/at event))
       (let [res (boundary/run-scenarios! deps manifest to-run)]
         (doseq [rep (if (r/ok? res) (:ok res) [])]
-          (log/info "hive-cljs watch:" (verdict/summarize rep)
-                    (if-let [id (:run/id rep)] (str "[run " id "]") ""))
+          (log/info (run-line rep))
           (record! state-ref (cond-> {:at (now) :report rep}
                                (:run/id rep) (assoc :run-id (:run/id rep)))))
         (swap! state-ref assoc :last-reports (if (r/ok? res) (:ok res) []))))
