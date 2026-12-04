@@ -9,6 +9,7 @@
             [hive-cljs.manifest :as manifest]
             [hive-cljs.plan :as plan]
             [hive-cljs.ports :as ports]
+            [hive-cljs.run-id :as run-id]
             [hive-cljs.verdict :as verdict]
             [hive-dsl.result :as r]
             [hive-cljs.mutation :as mutation]
@@ -571,11 +572,80 @@
     (let [res (ports/perform! driver session op)]
       (if (r/err? res) {:state :error :detail (pr-str res)} (:ok res)))))
 
+(defn artifact-kind
+  "Artifact kind by file extension: png/jpg/jpeg/gif/webp :image, webm/mp4
+   :video, zip :trace, har :har, json :json, log :log, anything else :file."
+  [path]
+  (let [ext (some-> (re-find #"\.([^./\\]+)$" (str path)) second str/lower-case)]
+    (case ext
+      ("png" "jpg" "jpeg" "gif" "webp") :image
+      ("webm" "mp4")                    :video
+      "zip"                             :trace
+      "har"                             :har
+      "json"                            :json
+      "log"                             :log
+      :file)))
+
+(defn- digest-file
+  "`{:sha256 hex :bytes n}` of a file, streamed; `:bytes` counts the bytes the
+   digest actually covered, inside the read loop."
+  [^java.io.File f]
+  (let [md  (java.security.MessageDigest/getInstance "SHA-256")
+        buf (byte-array 8192)]
+    (with-open [in (io/input-stream f)]
+      (loop [total 0]
+        (let [n (.read in buf)]
+          (if (pos? n)
+            (do (.update md buf 0 n)
+                (recur (+ total n)))
+            {:sha256 (apply str (map #(format "%02x" (bit-and % 0xff)) (.digest md)))
+             :bytes  total}))))))
+
+(defn artifact-record
+  "One artifact path → `schema/ArtifactRecord`. A regular file that could be read
+   carries its `:sha256` and `:bytes` (the bytes digested). Anything else is
+   listed, never dropped, with `:missing? true` and no hash. A `:reason` says
+   why: `:not-a-file` (a directory, FIFO, symlink loop...) or `:unreadable`; an
+   absent path carries no `:reason` (no reason means `:absent`). Symbolic links
+   are followed."
+  [path]
+  (let [f    (io/file (str path))
+        kind (artifact-kind path)
+        base {:path (str path) :kind kind}
+        gone (fn [reason] (assoc base :missing? true :reason reason))]
+    (cond
+      (.isFile f)
+      (try (merge base (digest-file f))
+           (catch Exception _ (gone :unreadable)))
+
+      (or (.exists f) (java.nio.file.Files/isSymbolicLink (.toPath f)))
+      (gone :not-a-file)
+
+      ;; An absent path keeps the original shape, {:path :kind :missing? true}:
+      ;; no :reason means :absent (an existing assertion pins that exact map).
+      :else
+      (assoc base :missing? true))))
+
+(defn artifact-records
+  "Artifact paths → a vector of records, in order, one per distinct path."
+  [paths]
+  (mapv artifact-record (distinct (remove str/blank? (map str paths)))))
+
 (defn run-plan!
   "Execute a RunPlan against injected ports. Returns a Result of a RunReport.
 
    deps: {:driver IBrowserDriver (required when the plan has browser ops)
           :cljs-eval ICljsEval   (required when the plan has runtime ops)}
+
+   opts (optional third argument):
+         {:run/id    a run id to carry into the report (wins over the generator)
+          :run/id-fn a zero-arg function minting the run id (default: a random
+                     UUID string)}
+   One id is resolved per call, before any session is opened (`hive-cljs.run-id`),
+   and reported as `:run/id`. A `:run/id` that is a keyword, symbol, UUID or
+   number is coerced to a string; a blank string or any other type is refused
+   as `:run/invalid-run-id` before the session opens. A `:run/id-fn` result that
+   is nil, blank or not a string falls back to the default generator.
 
    A runtime channel reaches the driven page one of two ways. An `ISessionBound`
    channel evaluates INSIDE the session, so it is bound to it and its document
@@ -587,74 +657,92 @@
    With `:app-db-schema` configured, a passing step is re-checked against that
    schema before it counts as green. Steps after the first failure are reported
    as :skipped."
-  [deps plan]
-  (let [channels       (plan/channels-used plan)
-        needs-browser? (contains? channels :browser)
-        needs-runtime? (contains? channels :runtime)
-        rt             (:plan/runtime plan)
-        build-id       (:plan/build plan)
-        ops            (:plan/ops plan)
-        last-index     (dec (count ops))
-        started        (System/currentTimeMillis)]
-    (if (and needs-browser? (nil? (:driver deps)))
-      (r/err :run/no-driver {:scenario (:plan/scenario plan)})
-      (let [session-res (if needs-browser?
-                          (ports/open-session! (:driver deps) (:plan/session plan))
-                          (r/ok nil))]
-        (if (r/err? session-res)
-          session-res
-          (let [session (:ok session-res)
-                deps    (cond-> deps
-                          (and session (ports/session-bound? (:cljs-eval deps)))
-                          (update :cljs-eval ports/with-session session))
-                _       (bootstrap-channel! deps session)
-                token   (when (and session needs-runtime? (affinity-possible? deps))
-                          (let [t (str (random-uuid))]
-                            (when (r/ok? (ports/mark-session! (:driver deps) session t)) t)))
-                state   (atom {})]
-            (try
-              (let [{:keys [results artifacts]}
-                    (reduce
-                     (fn [{:keys [halted] :as acc} [idx op]]
-                       (if halted
-                         (update acc :results conj
-                                 (verdict/skipped-result idx op "earlier step failed"))
-                         (let [raw     (outcome-of deps state session build-id token rt op)
-                               outcome (or (when (and (= :pass (:state raw))
-                                                      (invariant-applies? rt op (= idx last-index)))
-                                             (some-> (check-invariant! (:cljs-eval deps) build-id rt)
-                                                     (assoc :elapsed-ms (:elapsed-ms raw))))
-                                           raw)
-                               result  (verdict/step-result idx op outcome)]
-                           (-> acc
-                               (assoc :halted (contains? #{:fail :error} (:step/state result)))
-                               (update :results conj result)
-                               (update :artifacts into (:artifacts raw))))))
-                     {:halted false :results [] :artifacts []}
-                     (map-indexed vector ops))]
-                (r/ok (verdict/report (:plan/scenario plan) results
-                                      {:elapsed-ms (- (System/currentTimeMillis) started)
-                                       :artifacts artifacts})))
-              (finally
-                (when token (ports/unbind-runtime! (:cljs-eval deps)))
-                (when session (ports/close-session! (:driver deps) session))))))))))
+  ([deps plan] (run-plan! deps plan {}))
+  ([deps plan opts]
+   (let [channels       (plan/channels-used plan)
+         needs-browser? (contains? channels :browser)
+         needs-runtime? (contains? channels :runtime)
+         rt             (:plan/runtime plan)
+         build-id       (:plan/build plan)
+         ops            (:plan/ops plan)
+         last-index     (dec (count ops))
+         started        (System/currentTimeMillis)
+         id-res         (run-id/resolve-id opts)]
+     (cond
+       (and needs-browser? (nil? (:driver deps)))
+       (r/err :run/no-driver {:scenario (:plan/scenario plan)})
+
+       (r/err? id-res)
+       id-res
+
+       :else
+       (let [session-res (if needs-browser?
+                           (ports/open-session! (:driver deps) (:plan/session plan))
+                           (r/ok nil))]
+         (if (r/err? session-res)
+           session-res
+           (let [session (:ok session-res)
+                 run-id  (:ok id-res)
+                 deps    (cond-> deps
+                           (and session (ports/session-bound? (:cljs-eval deps)))
+                           (update :cljs-eval ports/with-session session))
+                 _       (bootstrap-channel! deps session)
+                 token   (when (and session needs-runtime? (affinity-possible? deps))
+                           (let [t (str (random-uuid))]
+                             (when (r/ok? (ports/mark-session! (:driver deps) session t)) t)))
+                 state   (atom {})]
+             (try
+               (let [{:keys [results artifacts]}
+                     (reduce
+                      (fn [{:keys [halted] :as acc} [idx op]]
+                        (if halted
+                          (update acc :results conj
+                                  (verdict/skipped-result idx op "earlier step failed"))
+                          (let [raw     (outcome-of deps state session build-id token rt op)
+                                outcome (or (when (and (= :pass (:state raw))
+                                                       (invariant-applies? rt op (= idx last-index)))
+                                              (some-> (check-invariant! (:cljs-eval deps) build-id rt)
+                                                      (assoc :elapsed-ms (:elapsed-ms raw))))
+                                            raw)
+                                result  (verdict/step-result idx op outcome)]
+                            (-> acc
+                                (assoc :halted (contains? #{:fail :error} (:step/state result)))
+                                (update :results conj result)
+                                (update :artifacts into (:artifacts raw))))))
+                      {:halted false :results [] :artifacts []}
+                      (map-indexed vector ops))]
+                 (r/ok (verdict/report (:plan/scenario plan) results
+                                       {:elapsed-ms (- (System/currentTimeMillis) started)
+                                        :artifacts artifacts
+                                        :run-id run-id
+                                        :artifact-records (artifact-records artifacts)})))
+               (finally
+                 (when token (ports/unbind-runtime! (:cljs-eval deps)))
+                 (when session (ports/close-session! (:driver deps) session)))))))))))
 
 (defn run-scenario!
-  "Manifest + scenario id → Result of a RunReport."
-  [deps manifest scenario-id]
-  (r/bind (plan/plan-for-id manifest scenario-id)
-          #(run-plan! deps %)))
+  "Manifest + scenario id → Result of a RunReport. `opts` are `run-plan!`'s
+   options (`:run/id`, `:run/id-fn`)."
+  ([deps manifest scenario-id] (run-scenario! deps manifest scenario-id {}))
+  ([deps manifest scenario-id opts]
+   (r/bind (plan/plan-for-id manifest scenario-id)
+           #(run-plan! deps % opts))))
 
 (defn run-scenarios!
-  "Run several scenarios, collecting every report (no short-circuit)."
-  [deps manifest ids]
-  (r/ok (mapv (fn [id]
-                (let [res (run-scenario! deps manifest id)]
-                  (if (r/ok? res)
-                    (:ok res)
-                    {:run/scenario id :run/state :error
-                     :run/steps [] :run/error res})))
-              ids)))
+  "Run several scenarios, collecting every report (no short-circuit).
+   `opts` are `run-plan!`'s options, except `:run/id`: one id cannot name
+   several runs, so each scenario mints its own through `:run/id-fn`."
+  ([deps manifest ids] (run-scenarios! deps manifest ids {}))
+  ([deps manifest ids opts]
+   (let [opts (dissoc opts :run/id)]
+     (r/ok (mapv (fn [id]
+                   (let [res (run-scenario! deps manifest id opts)]
+                     (if (r/ok? res)
+                       (:ok res)
+                       {:run/id (:ok (run-id/resolve-id opts))
+                        :run/scenario id :run/state :error
+                        :run/steps [] :run/error res})))
+                 ids)))))
 
 (defn run-tagged!
   "Run every scenario carrying any of `tags`."

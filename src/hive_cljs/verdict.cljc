@@ -122,14 +122,19 @@
       :else                          :pass)))
 
 (defn report
-  "Scenario id + step results → `schema/RunReport`."
+  "Scenario id + step results → `schema/RunReport`.
+
+   opts: `:elapsed-ms`, `:artifacts` (path strings), and the additive
+   `:run-id` and `:artifact-records`, each carried only when present."
   ([scenario-id results] (report scenario-id results {}))
-  ([scenario-id results {:keys [elapsed-ms artifacts]}]
+  ([scenario-id results {:keys [elapsed-ms artifacts run-id artifact-records]}]
    (cond-> {:run/scenario scenario-id
             :run/state    (run-state results)
             :run/steps    (vec results)}
-     elapsed-ms      (assoc :run/elapsed-ms elapsed-ms)
-     (seq artifacts) (assoc :run/artifacts (vec artifacts)))))
+     elapsed-ms             (assoc :run/elapsed-ms elapsed-ms)
+     (seq artifacts)        (assoc :run/artifacts (vec artifacts))
+     run-id                 (assoc :run/id run-id)
+     (seq artifact-records) (assoc :run/artifact-records (vec artifact-records)))))
 
 (defn run-ok?
   [rep]
