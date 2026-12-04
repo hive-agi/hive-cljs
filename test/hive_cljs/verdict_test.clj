@@ -60,6 +60,23 @@
       (is (= "login: incomplete (1 pass, 0 fail, 0 error, 1 incomplete, 0 skipped)"
              (verdict/summarize rep))))))
 
+(deftest an-old-shape-report-still-validates
+  (let [old {:run/scenario :login
+             :run/state :pass
+             :run/steps [{:step/index 0 :step/kind :goto :step/state :pass}]
+             :run/elapsed-ms 12
+             :run/artifacts ["/tmp/a.png"]}]
+    (is (m/validate s/RunReport old) (pr-str (m/explain s/RunReport old))))
+  (testing "the new keys are optional and typed"
+    (let [base {:run/scenario :login :run/state :pass :run/steps []}
+          sha  (apply str (repeat 64 "a"))]
+      (is (m/validate s/RunReport (assoc base :run/id "r-1"
+                                         :run/artifact-records
+                                         [{:path "/tmp/a.png" :kind :image :sha256 sha :bytes 3}
+                                          {:path "/tmp/b.zip" :kind :trace :missing? true}])))
+      (is (not (m/validate s/RunReport (assoc base :run/id ""))))
+      (is (not (m/validate s/RunReport (assoc base :run/artifact-records [{:path "x"}])))))))
+
 (deftest sync-db-folds-relay-changes
   (let [snap (sync-db/apply-snapshot
               {} P {:shadow.cljs/builds
