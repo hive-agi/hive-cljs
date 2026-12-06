@@ -223,13 +223,22 @@
   (runtime-available? [_ _] true)
 
   ports/IRuntimeAffinity
-  (bind-runtime! [_ build-id token]
+  (bind-runtime! [this build-id token]
+    (ports/bind-runtime! this build-id token nil))
+
+  ;; The stub costs nothing, so a budget only has to be HONOURED: an expired one
+  ;; is refused rather than silently ignored, which is what lets a test prove the
+  ;; deadline reaches the adapter instead of only the retry loop.
+  (bind-runtime! [_ build-id token remaining-ms]
     (swap! state-ref update :binds conj [build-id token])
-    (let [{:keys [accept-any-token? runtimes]} @state-ref]
-      (if-let [rt (if accept-any-token? 1 (get runtimes token))]
-        (do (swap! state-ref assoc :bound rt) (r/ok rt))
-        (r/err :cljs-eval/runtime-not-identified
-               {:build build-id :token token :connected (vec (vals runtimes))}))))
+    (if (and remaining-ms (<= remaining-ms 0))
+      (r/err :cljs-eval/bind-deadline
+             {:build build-id :token token :connected (vec (vals (:runtimes @state-ref)))})
+      (let [{:keys [accept-any-token? runtimes]} @state-ref]
+        (if-let [rt (if accept-any-token? 1 (get runtimes token))]
+          (do (swap! state-ref assoc :bound rt) (r/ok rt))
+          (r/err :cljs-eval/runtime-not-identified
+                 {:build build-id :token token :connected (vec (vals runtimes))})))))
 
   (unbind-runtime! [_]
     (swap! state-ref dissoc :bound)

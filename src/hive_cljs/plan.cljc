@@ -70,15 +70,17 @@
 
 (defn runtime-opts
   "Runtime-channel options for a run — what the boundary needs that the browser
-   session does not: how long to poll a condition-wait, and which app-db
+   session does not: how long to poll a condition-wait, how long to let the
+   driven page's runtime register before the first runtime op, and which app-db
    invariant to assert between steps."
   [manifest frame]
   (let [e2e (:manifest/e2e manifest)]
     (cond-> {:timeout-ms (:timeout-ms e2e)
              :poll-ms    (:poll-ms e2e)}
-      frame                 (assoc :frame frame)
-      (:app-db-schema e2e)  (assoc :app-db-schema (:app-db-schema e2e))
-      (:app-db-check e2e)   (assoc :app-db-check (:app-db-check e2e)))))
+      frame                       (assoc :frame frame)
+      (:app-db-schema e2e)        (assoc :app-db-schema (:app-db-schema e2e))
+      (:app-db-check e2e)         (assoc :app-db-check (:app-db-check e2e))
+      (:runtime-readiness-ms e2e) (assoc :readiness-ms (:runtime-readiness-ms e2e)))))
 
 (defn default-build
   "Build a scenario runs against when it names none: the project's sole build,

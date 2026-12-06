@@ -459,6 +459,13 @@
    [:iframe {:optional true} Selector]
    [:timeout-ms Millis]
    [:poll-ms Millis]
+   ;; How long the driven page's runtime may take to register before the first
+   ;; runtime op gives up. A toolchain registers a page's runtime AFTER that
+   ;; page's bundle is ready, so a run that binds at its first runtime op binds
+   ;; too early and reports an unbound runtime for a page that binds a moment
+   ;; later. Absent or zero means attempt once, never wait — the shipped
+   ;; behaviour, kept as the default.
+   [:runtime-readiness-ms {:optional true} Millis]
    [:frame {:optional true} :keyword]
    [:app-db-schema {:optional true} :symbol]
    [:app-db-check {:optional true} AppDbCheck]
