@@ -1,7 +1,7 @@
 {:paths ["src" "resources"]
 
  :deps
- {org.clojure/clojure           {:mvn/version "1.12.6"}
+ {org.clojure/clojure           {:mvn/version "1.12.8"}
 
   ;; hive-addon — IAddon protocol + CLI subcommand dispatcher (host bridge)
   io.github.hive-agi/hive-addon {:mvn/version "1.1.16"}
@@ -21,10 +21,10 @@
   ;; hive-events — event bus for build → e2e coupling
   io.github.hive-agi/hive-events {:mvn/version "0.6.6"}
 
-  metosin/malli                 {:mvn/version "0.20.3"}
+  metosin/malli                 {:mvn/version "0.20.4"}
 
   ;; shadow-cljs remote-relay transport (websocket + transit)
-  com.cognitect/transit-clj     {:mvn/version "1.1.363"}
+  com.cognitect/transit-clj     {:mvn/version "1.2.372"}
   stylefruits/gniazdo           {:mvn/version "1.2.2"}
   clj-http/clj-http             {:mvn/version "3.13.1"}
 
@@ -38,7 +38,7 @@
   ;; that mounts this lib — the host would otherwise have to declare our vendor.
   ;; ~195M in ~/.m2 (driver-bundle ships node + the driver); nothing is
   ;; extracted or launched until a scenario opens a session.
-  com.microsoft.playwright/playwright {:mvn/version "1.64.0"}
+  com.microsoft.playwright/playwright {:mvn/version "1.66.1"}
   org.clojure/data.json {:mvn/version "2.5.2"}}
 
  :aliases
