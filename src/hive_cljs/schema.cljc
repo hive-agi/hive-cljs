@@ -333,6 +333,14 @@
   [:and [:or :int :double]
    [:fn {:error/message "device scale factor must be positive"} pos?]])
 
+(def ReducedMotion
+  "What `prefers-reduced-motion` answers in the page."
+  [:enum :reduce :no-preference])
+
+(def ColorScheme
+  "What `prefers-color-scheme` answers in the page."
+  [:enum :light :dark :no-preference])
+
 (def PlatformSpec
   "One browser/context variant in an e2e matrix."
   [:map {:closed true}
@@ -342,6 +350,8 @@
    [:is-mobile {:optional true} :boolean]
    [:has-touch {:optional true} :boolean]
    [:device-scale-factor {:optional true} DeviceScaleFactor]
+   [:reduced-motion {:optional true} ReducedMotion]
+   [:color-scheme {:optional true} ColorScheme]
    [:tags {:optional true} [:set :keyword]]
    [:doc {:optional true} :string]])
 
@@ -357,6 +367,8 @@
    [:is-mobile {:optional true} :boolean]
    [:has-touch {:optional true} :boolean]
    [:device-scale-factor {:optional true} DeviceScaleFactor]
+   [:reduced-motion {:optional true} ReducedMotion]
+   [:color-scheme {:optional true} ColorScheme]
    ;; A selector — string or selector data — like every DOM step's.
    [:iframe {:optional true} Selector]
    [:launch-args {:optional true} LaunchArgs]

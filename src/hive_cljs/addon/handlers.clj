@@ -31,11 +31,19 @@
     :else        nil))
 
 (defn ->tags
+  "Tag keywords named by `x`: a collection of names or keywords, or text that
+   holds them separated by commas or spaces. Text may also be a printed
+   collection, `[:a :b]` or `[\"a\",\"b\"]`, which is what a host makes of an
+   array sent for a string param."
   [x]
   (cond
-    (nil? x)     #{}
-    (coll? x)    (set (keep ->keyword x))
-    (string? x)  (set (keep ->keyword (str/split x #"[,\s]+")))
+    (keyword? x) #{x}
+    (coll? x)    (into #{} (mapcat ->tags) x)
+    (string? x)  (into #{}
+                       (comp (map #(str/replace % #"^:" ""))
+                             (remove str/blank?)
+                             (map keyword))
+                       (str/split x #"[,\s\"'#\[\](){}]+"))
     :else        #{}))
 
 (defn ->fault-kinds

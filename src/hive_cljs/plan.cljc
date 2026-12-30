@@ -133,6 +133,8 @@
                     (contains? scenario :has-touch) (assoc :has-touch (:has-touch scenario))
                     (:device-scale-factor scenario)
                     (assoc :device-scale-factor (:device-scale-factor scenario))
+                    (:reduced-motion scenario) (assoc :reduced-motion (:reduced-motion scenario))
+                    (:color-scheme scenario) (assoc :color-scheme (:color-scheme scenario))
                     (:iframe scenario) (assoc :iframe (:iframe scenario))
                     (seq args) (assoc :launch-args args)))]
      (cond

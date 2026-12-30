@@ -90,6 +90,24 @@
     (is (= 2.0 (:device-scale-factor session)))
     (is (m/validate s/RunPlan p) (pr-str (m/explain s/RunPlan p)))))
 
+(deftest media-features-reach-the-session
+  (let [parse (fn [e2e] (manifest/parse (update fix/raw :hive.cljs/e2e merge e2e) "/tmp/x"))
+        sc    {:id :calm :steps [[:goto "/"]]
+               :reduced-motion :reduce :color-scheme :dark}
+        media #(select-keys (:plan/session (:ok %)) [:reduced-motion :color-scheme])]
+    (testing "declared on a scenario"
+      (is (= {:reduced-motion :reduce :color-scheme :dark}
+             (media (plan/plan-for-id (:ok (parse {:scenarios [sc]})) :calm)))))
+    (testing "declared on a platform of the matrix"
+      (is (= {:reduced-motion :reduce}
+             (media (plan/plan-for-id (:ok (parse {:matrix {:calm {:reduced-motion :reduce}}}))
+                                      :login/calm)))))
+    (testing "absent when nothing declares them"
+      (is (= {} (media (plan/plan-for-id fix/manifest :login)))))
+    (testing "a value no browser knows is refused"
+      (is (= :manifest/invalid
+             (:error (parse {:scenarios [(assoc sc :color-scheme :sepia)]})))))))
+
 (deftest an-iframe-scopes-a-run-and-a-scenario-overrides-the-manifests
   ;; A composition host renders the app under test in a child document, so the
   ;; selector every step carries has to address THAT document. The knob travels

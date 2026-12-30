@@ -98,6 +98,7 @@
            :else                         (r/ok {:value (read-edn (last values))
                                                :printed printed})))
        (catch Exception e
+         (some-> (:broken conn) (reset! true))
          (r/err :cljs-eval/transport-failed {:cause (.getMessage e)})))
      (r/err :cljs-eval/not-connected {}))))
 
@@ -290,17 +291,64 @@
        ;; contract promises, rather than letting it escape the public port; its
        ;; message is therefore the ORIGINAL cause, not a rebranded deadline.
        (catch Exception e
+         (some-> (:broken conn) (reset! true))
          (r/err :cljs-eval/transport-failed
                 {:build build-id :cause (.getMessage e)}))))))
+
+(defn- open-conn
+  "Result of a connection to `address` {:host :nrepl-port}:
+   {:transport :client :address :broken}. `:broken` is an atom that turns true
+   when a round trip on the connection throws. `handshake-ms` bounds the wait
+   for the session, not the evals that follow."
+  [{:keys [host nrepl-port] :as address} opts handshake-ms]
+  (try
+    (let [transport (nrepl/connect :host (or host "localhost") :port nrepl-port)]
+      (try
+        (let [session (nrepl/new-session (nrepl/client transport handshake-ms))]
+          (r/ok {:transport transport
+                 :client    (nrepl/client-session
+                             (nrepl/client transport (:timeout-ms opts default-timeout-ms))
+                             :session session)
+                 :address   address
+                 :broken    (atom false)}))
+        (catch Exception e
+          (.close ^java.io.Closeable transport)
+          (throw e))))
+    (catch Exception e
+      (r/err :cljs-eval/connect-failed {:port nrepl-port :cause (.getMessage e)}))))
+
+(defn- close-transport!
+  [{:keys [transport]}]
+  (when transport
+    (try (.close ^java.io.Closeable transport) (catch Exception _best-effort-close nil))))
+
+(defn- live-conn!
+  "Result of the connection in `conn-atom`, opened anew when a round trip on it
+   threw. An nREPL client cannot be used after that: it keeps the response seq
+   whose read failed, and each later read answers the same failure. The runtime
+   pin is kept. A closed channel (nil) stays closed. `remaining-ms`, when given,
+   bounds the new session's handshake."
+  ([conn-atom opts] (live-conn! conn-atom opts nil))
+  ([conn-atom opts remaining-ms]
+   (locking conn-atom
+     (let [{:keys [address broken] :as conn} @conn-atom]
+       (if-not (and address broken @broken)
+         (r/ok conn)
+         (do (close-transport! conn)
+             (r/bind (open-conn address opts
+                                (remaining-or remaining-ms
+                                              (:timeout-ms opts default-timeout-ms)))
+                     (fn [fresh] (r/ok (swap! conn-atom merge fresh))))))))))
 
 (defrecord ShadowNrepl [conn-atom opts]
   ports/ICljsEval
   ;; `form` may be a form or source text: it is printed here, at the edge,
   ;; and nowhere upstream.
   (eval-cljs [_ build-id form]
-    (let [{:keys [runtime-id] :as conn} @conn-atom]
-      (run-cljs conn build-id form runtime-id
-                (:timeout-ms opts default-timeout-ms))))
+    (r/bind (live-conn! conn-atom opts)
+            (fn [{:keys [runtime-id] :as conn}]
+              (run-cljs conn build-id form runtime-id
+                        (:timeout-ms opts default-timeout-ms)))))
 
   (runtime-available? [this build-id]
     (let [res (ports/eval-cljs this build-id 1)]
@@ -315,9 +363,14 @@
   ;; by an attempt that RETURNED. An expired budget yields an err and no
   ;; :runtime-id, so a deadline can never leave a half-made pin behind.
   (bind-runtime! [_ build-id token remaining-ms]
-    (let [res (find-runtime @conn-atom build-id token
-                            (:timeout-ms opts default-timeout-ms)
-                            remaining-ms)]
+    (let [started (System/currentTimeMillis)
+          left    (fn [] (some-> remaining-ms
+                                 (- (- (System/currentTimeMillis) started))))
+          res (r/bind (live-conn! conn-atom opts remaining-ms)
+                      (fn [conn]
+                        (find-runtime conn build-id token
+                                      (:timeout-ms opts default-timeout-ms)
+                                      (left))))]
       (when (r/ok? res)
         (swap! conn-atom assoc :runtime-id (:ok res)))
       res))
@@ -328,11 +381,10 @@
 
   ports/IRuntimeInventory
   (connected-runtimes [_ build-id]
-    (let [res (eval-clj @conn-atom (repl-runtimes-form build-id)
-                        (:timeout-ms opts default-timeout-ms))]
-      (if (r/err? res)
-        res
-        (r/ok (vec (get-in res [:ok :value]))))))
+    (r/bind (r/bind (live-conn! conn-atom opts)
+                    #(eval-clj % (repl-runtimes-form build-id)
+                               (:timeout-ms opts default-timeout-ms)))
+            (fn [{:keys [value]}] (r/ok (vec value)))))
 
   (pinned-runtime [_] (:runtime-id @conn-atom))
 
@@ -353,23 +405,19 @@
   "Open an nREPL connection for cljs evaluation.
    conn: {:host str :nrepl-port int}. Returns a Result of a ShadowNrepl."
   ([conn] (connect! conn {}))
-  ([{:keys [host nrepl-port]} opts]
+  ([{:keys [nrepl-port] :as address} opts]
    (if-not nrepl-port
      (r/err :cljs-eval/no-nrepl-port
             {:hint "set :nrepl-port under :hive.cljs/shadow in hive-cljs.edn"})
-     (try
-       (let [transport (nrepl/connect :host (or host "localhost") :port nrepl-port)
-             client    (nrepl/client transport (:timeout-ms opts default-timeout-ms))
-             session   (nrepl/client-session client)]
-         (r/ok (->ShadowNrepl (atom {:transport transport :client session}) opts)))
-       (catch Exception e
-         (r/err :cljs-eval/connect-failed {:port nrepl-port :cause (.getMessage e)}))))))
+     (r/bind (open-conn address opts (:timeout-ms opts default-timeout-ms))
+             (fn [conn] (r/ok (->ShadowNrepl (atom conn) opts)))))))
 
 (defn disconnect!
   [^ShadowNrepl c]
-  (when-let [{:keys [transport]} @(:conn-atom c)]
-    (try (.close ^java.io.Closeable transport) (catch Exception _ nil)))
-  (reset! (:conn-atom c) nil)
+  (let [conn-atom (:conn-atom c)]
+    (locking conn-atom
+      (close-transport! @conn-atom)
+      (reset! conn-atom nil)))
   (r/ok nil))
 
 (defn blank-port?

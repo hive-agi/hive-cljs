@@ -133,13 +133,16 @@
     (contains? raw :is-mobile) (assoc :is-mobile (:is-mobile raw))
     (contains? raw :has-touch) (assoc :has-touch (:has-touch raw))
     (:device-scale-factor raw) (assoc :device-scale-factor (:device-scale-factor raw))
+    (:reduced-motion raw) (assoc :reduced-motion (:reduced-motion raw))
+    (:color-scheme raw) (assoc :color-scheme (:color-scheme raw))
     (:iframe raw)   (assoc :iframe (:iframe raw))
     (contains? raw :launch-args) (assoc :launch-args (vec (:launch-args raw)))
     (:doc raw)      (assoc :doc (:doc raw))
     (seq (:tags raw)) (assoc :tags (set (:tags raw)))))
 
 (def ^:private platform-keys
-  [:browser :viewport :user-agent :is-mobile :has-touch :device-scale-factor])
+  [:browser :viewport :user-agent :is-mobile :has-touch :device-scale-factor
+   :reduced-motion :color-scheme])
 
 (defn normalize-platform
   "Normalize one matrix entry without allowing arbitrary context keys through."
