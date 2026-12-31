@@ -329,7 +329,11 @@ are deterministic, retain the authored tags, and gain `:matrix` plus
 the same variants.
 
 Supported platform options are `:browser`, `:viewport`, `:user-agent`,
-`:is-mobile`, `:has-touch`, `:device-scale-factor`, `:tags`, and `:doc`.
+`:is-mobile`, `:has-touch`, `:device-scale-factor`, `:reduced-motion`
+(`:reduce`, `:no-preference`), `:color-scheme` (`:light`, `:dark`,
+`:no-preference`), `:tags`, and `:doc`. One scenario may set the same context
+options itself. The last two make the page's own `prefers-reduced-motion` and
+`prefers-color-scheme` rules apply.
 WebKit is a strong local approximation for iOS Safari behavior, but it is not
 the iOS Simulator; final Safari confidence still requires macOS/Xcode or a
 real-device service.

@@ -45,6 +45,17 @@
         (is (= :browser/iframe-unresolved (:error res)))
         (is (= "#missing" (:selector res)))))))
 
+(deftest media-features-reach-the-browser-context
+  (let [media (fn [spec]
+                (let [opts (pw/context-options spec)]
+                  (mapv #(some-> % (.orElse nil) str)
+                        [(.-reducedMotion opts) (.-colorScheme opts)])))]
+    (is (= ["REDUCE" "DARK"] (media {:reduced-motion :reduce :color-scheme :dark})))
+    (is (= ["NO_PREFERENCE" "LIGHT"]
+           (media {:reduced-motion :no-preference :color-scheme :light})))
+    (is (= [nil "NO_PREFERENCE"] (media {:color-scheme :no-preference})))
+    (is (= [nil nil] (media {})) "an absent key keeps the browser's default")))
+
 (deftest launch-args-reach-the-browser-process-options
   (is (= ["--use-fake-device-for-media-stream"]
          (vec (.-args (pw/launch-options :chromium true nil ["--use-fake-device-for-media-stream"])))))

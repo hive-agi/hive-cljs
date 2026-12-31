@@ -141,7 +141,23 @@
   (is (= :app (h/->keyword :app)))
   (is (= #{:smoke :slow} (h/->tags "smoke, slow")))
   (is (= #{:smoke} (h/->tags [:smoke])))
-  (is (= #{} (h/->tags nil))))
+  (is (= #{} (h/->tags nil)))
+  (testing "every spelling of the same tags reads the same"
+    (doseq [spelling [":mobile :a11y" "mobile,a11y" "[:mobile :a11y]"
+                      "[\"mobile\",\"a11y\"]" "#{:mobile :a11y}" ["mobile" "a11y"]
+                      [":mobile" ":a11y"] [:mobile :a11y] [":mobile :a11y"]]]
+      (is (= #{:mobile :a11y} (h/->tags spelling)) (pr-str spelling))))
+  (testing "text that names nothing names no tag"
+    (is (= #{} (h/->tags "") (h/->tags "[]") (h/->tags " , ")))))
+
+(deftest a-tag-run-that-matches-nothing-is-refused
+  (with-redefs [hive-cljs.addon.handlers/with-session
+                (fn [_params f] (f {:manifest hive-cljs.fixtures/manifest}))
+                system/run-deps (fn [_] {})]
+    (let [res (h/e2e-run {:tags "smoek"})]
+      (is (= :scenario/none-matched (:error res)))
+      (is (= [:smoek] (:tags res)))
+      (is (contains? (set (:known res)) :smoke)))))
 
 (deftest missing-params-are-typed-errors
   (testing "compile without a build"

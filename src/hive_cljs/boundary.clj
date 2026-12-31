@@ -802,9 +802,16 @@
                  ids)))))
 
 (defn run-tagged!
-  "Run every scenario carrying any of `tags`."
+  "Run every scenario carrying any of `tags`. Tags no scenario carries are
+   `:scenario/none-matched`, naming the tags asked for and the tags that exist:
+   an empty run would read as a green one."
   [deps manifest tags]
-  (run-scenarios! deps manifest (mapv :id (manifest/scenarios-by-tag manifest tags))))
+  (let [scenarios (manifest/scenarios-by-tag manifest tags)]
+    (if (empty? scenarios)
+      (r/err :scenario/none-matched
+             {:tags  (vec (sort tags))
+              :known (vec (sort (into #{} (mapcat :tags) (manifest/scenarios manifest))))})
+      (run-scenarios! deps manifest (mapv :id scenarios)))))
 
 (defn- goto-op
   "The plan's own first navigation, else one synthesized from its base-url."
