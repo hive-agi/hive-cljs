@@ -25,7 +25,8 @@
            [java.time Instant]
            [java.util IdentityHashMap UUID]
            [java.util.concurrent.atomic AtomicLong]
-[com.microsoft.playwright Browser$NewContextOptions]))
+           [com.microsoft.playwright Browser$NewContextOptions]
+           [com.microsoft.playwright.options ColorScheme ReducedMotion]))
 
 ;; Copyright (C) 2026 Pedro Gomes Branquinho (BuddhiLW) <pedrogbranquinho@gmail.com>
 ;;
@@ -569,23 +570,39 @@
   [token]
   (probe/->js (list 'set! 'js/window.__hiveCljsToken (str token))))
 
+(defn context-options
+  "Browser context options of one session: size, device and the media features
+   the page's own `@media` rules read. A key that is absent keeps the browser's
+   default."
+  ^Browser$NewContextOptions
+  [{:keys [ignore-https-errors viewport user-agent is-mobile has-touch
+           device-scale-factor reduced-motion color-scheme]}]
+  (cond-> (Browser$NewContextOptions.)
+    ignore-https-errors (.setIgnoreHTTPSErrors true)
+    viewport (.setViewportSize (int (:width viewport)) (int (:height viewport)))
+    user-agent (.setUserAgent (str user-agent))
+    (some? is-mobile) (.setIsMobile (boolean is-mobile))
+    (some? has-touch) (.setHasTouch (boolean has-touch))
+    device-scale-factor (.setDeviceScaleFactor (double device-scale-factor))
+    reduced-motion (.setReducedMotion ^ReducedMotion
+                                      (case reduced-motion
+                                        :reduce ReducedMotion/REDUCE
+                                        :no-preference ReducedMotion/NO_PREFERENCE))
+    color-scheme (.setColorScheme ^ColorScheme
+                                  (case color-scheme
+                                    :light ColorScheme/LIGHT
+                                    :dark ColorScheme/DARK
+                                    :no-preference ColorScheme/NO_PREFERENCE))))
+
 (defrecord PlaywrightDriver [pw-atom]
   ports/IBrowserDriver
-  (open-session! [_ {:keys [browser headless timeout-ms artifacts-dir ignore-https-errors
-                            viewport user-agent is-mobile has-touch device-scale-factor iframe
-                            window-class launch-args]}]
+  (open-session! [_ {:keys [browser headless timeout-ms artifacts-dir iframe
+                            window-class launch-args] :as session-spec}]
     (try
       (let [^Playwright pw (Playwright/create)
             br  (launch-browser pw (or browser :chromium) (if (nil? headless) true headless)
                                 (or window-class default-window-class) launch-args)
-            ctx-opts (cond-> (Browser$NewContextOptions.)
-                       ignore-https-errors (.setIgnoreHTTPSErrors true)
-                       viewport (.setViewportSize (int (:width viewport)) (int (:height viewport)))
-                       user-agent (.setUserAgent (str user-agent))
-                       (some? is-mobile) (.setIsMobile (boolean is-mobile))
-                       (some? has-touch) (.setHasTouch (boolean has-touch))
-                       device-scale-factor (.setDeviceScaleFactor (double device-scale-factor)))
-            ^BrowserContext ctx (.newContext br ctx-opts)
+            ^BrowserContext ctx (.newContext br (context-options session-spec))
             ^Page page (.newPage ctx)]
         (when timeout-ms
           (.setDefaultTimeout page (double timeout-ms)))
