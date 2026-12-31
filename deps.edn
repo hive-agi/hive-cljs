@@ -1,30 +1,30 @@
 {:paths ["src" "resources"]
 
  :deps
- {org.clojure/clojure           {:mvn/version "1.12.6"}
+ {org.clojure/clojure           {:mvn/version "1.12.8"}
 
   ;; hive-addon — IAddon protocol + CLI subcommand dispatcher (host bridge)
-  io.github.hive-agi/hive-addon {:mvn/version "1.1.14"}
+  io.github.hive-agi/hive-addon {:mvn/version "1.1.16"}
 
   ;; hive-dsl — Result monad, ADTs, error taxonomy
-  io.github.hive-agi/hive-dsl   {:mvn/version "0.7.2"}
+  io.github.hive-agi/hive-dsl   {:mvn/version "0.8.4"}
 
   ;; hive-di — defconfig: typed env/literal sources, Result-returning resolution
-  io.github.hive-agi/hive-di    {:mvn/version "0.5.3"}
+  io.github.hive-agi/hive-di    {:mvn/version "0.5.4"}
 
   ;; hive-schemas — malli value objects + schema-synthesized test facets
-  io.github.hive-agi/hive-schemas {:mvn/version "0.2.5"}
+  io.github.hive-agi/hive-schemas {:mvn/version "0.2.6"}
 
   ;; hive-weave — bounded execution primitives for the watch supervisor
-  io.github.hive-agi/hive-weave {:mvn/version "0.4.8"}
+  io.github.hive-agi/hive-weave {:mvn/version "0.4.10"}
 
   ;; hive-events — event bus for build → e2e coupling
-  io.github.hive-agi/hive-events {:mvn/version "0.6.2"}
+  io.github.hive-agi/hive-events {:mvn/version "0.6.6"}
 
-  metosin/malli                 {:mvn/version "0.20.3"}
+  metosin/malli                 {:mvn/version "0.20.4"}
 
   ;; shadow-cljs remote-relay transport (websocket + transit)
-  com.cognitect/transit-clj     {:mvn/version "1.1.363"}
+  com.cognitect/transit-clj     {:mvn/version "1.2.372"}
   stylefruits/gniazdo           {:mvn/version "1.2.2"}
   clj-http/clj-http             {:mvn/version "3.13.1"}
 
@@ -38,7 +38,7 @@
   ;; that mounts this lib — the host would otherwise have to declare our vendor.
   ;; ~195M in ~/.m2 (driver-bundle ships node + the driver); nothing is
   ;; extracted or launched until a scenario opens a session.
-  com.microsoft.playwright/playwright {:mvn/version "1.64.0"}
+  com.microsoft.playwright/playwright {:mvn/version "1.66.1"}
   org.clojure/data.json {:mvn/version "2.5.2"}}
 
  :aliases
@@ -49,7 +49,7 @@
   :test
   {:extra-paths ["test" "build"]
    :extra-deps {lambdaisland/kaocha          {:mvn/version "1.91.1392"}
-               io.github.hive-agi/hive-test {:mvn/version "0.5.5"}
+               io.github.hive-agi/hive-test {:mvn/version "0.6.3"}
                org.clojure/test.check       {:mvn/version "1.1.3"}
                com.gfredericks/test.chuck   {:mvn/version "0.2.15"}}
    :main-opts ["-m" "kaocha.runner"]}
@@ -67,5 +67,5 @@
   ;; the pure decision; it is on :build and :test, never in the jar.
   :build
   {:paths ["." "build"]
-   :deps {io.github.hive-agi/hive-build {:mvn/version "0.3.5"}}
+   :deps {io.github.hive-agi/hive-build {:mvn/version "0.3.7"}}
    :ns-default build}}}
